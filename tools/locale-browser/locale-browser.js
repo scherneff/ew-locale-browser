@@ -1,0 +1,665 @@
+import {
+  discoverLocales,
+  isRegionSegment,
+  splitLocalePath,
+  buildCoverageMatrix,
+  normalizePath,
+} from './locale-discovery.js';
+import { DAClient } from './da-client.js';
+import {
+  DEMO_ORG,
+  DEMO_REPO,
+  DEMO_ROOT_ENTRIES,
+  DEMO_PAGES_BY_LOCALE,
+  DEMO_STATUS,
+  DEMO_PAGE_PREVIEW,
+} from './demo-data.js';
+
+const state = {
+  mode: 'loading', // 'ew' | 'demo'
+  org: '',
+  repo: '',
+  ref: 'main',
+  token: '',
+  actions: null,
+  client: null,
+  locales: [],
+  activeLocale: '',
+  activeCanonicalPath: '',
+  activeFullPath: '',
+  canonicalPaths: [],
+  matrix: {},
+  statsByLocale: {},
+  statusCache: {},
+  activeTab: 'locales', // 'locales' | 'pages'
+  searchQuery: '',
+  busyKey: null,
+};
+
+let toastTimer;
+
+function showToast(message) {
+  const el = document.getElementById('toast');
+  if (!el) return;
+  el.textContent = message;
+  el.classList.add('visible');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('visible'), 3000);
+}
+
+async function resolveSDK(timeoutMs = 1500) {
+  const inIframe = window.self !== window.top;
+  if (!inIframe) return null;
+
+  const sdkPromise = window.DA_SDK
+    || import('https://da.live/nx/utils/sdk.js').then((m) => m.default).catch(() => null);
+
+  if (!sdkPromise) return null;
+
+  return Promise.race([
+    sdkPromise,
+    new Promise((resolve) => {
+      setTimeout(() => resolve(null), timeoutMs);
+    }),
+  ]);
+}
+
+function getStatusBadge(cell, statusEntry) {
+  if (!cell?.exists) return { cls: 'badge-missing', label: 'Missing' };
+  if (!statusEntry) return { cls: 'badge-draft', label: 'In DA' };
+  if (statusEntry.live?.status === 200) return { cls: 'badge-live', label: 'Live' };
+  if (statusEntry.preview?.status === 200) return { cls: 'badge-preview', label: 'Preview' };
+  return { cls: 'badge-draft', label: 'Draft' };
+}
+
+/**
+ * Navigates the Experience Workspace main content area (canvas) to a target page
+ * using DA_SDK's `actions.setHash('/org/repo/path')`.
+ * In standalone Demo Mode, updates the simulated EW content canvas beside the rail.
+ * @param {string} fullPath - e.g. "de-de/products/overview"
+ */
+function openInEWCanvas(fullPath) {
+  const clean = normalizePath(fullPath);
+  const { locale, relativePath } = splitLocalePath(clean, state.locales);
+
+  state.activeFullPath = clean;
+  if (locale) state.activeLocale = locale;
+  state.activeCanonicalPath = relativePath;
+
+  const targetHash = `/${state.org}/${state.repo}/${clean}`;
+
+  if (state.mode === 'ew' && state.actions?.setHash) {
+    state.actions.setHash(targetHash);
+    showToast(`Opened /${clean} in Experience Workspace`);
+  } else {
+    showToast(`Loaded #${targetHash} in EW content area`);
+  }
+
+  render();
+  fetchStatusForCanonicalPath(relativePath);
+}
+
+async function fetchStatusForCanonicalPath(relPath) {
+  const row = state.matrix[relPath];
+  if (!row) return;
+
+  await Promise.all(
+    state.locales.map(async (loc) => {
+      const cell = row[loc.id];
+      if (!cell?.exists || state.statusCache[cell.fullPath]) return;
+
+      if (state.mode === 'demo') {
+        state.statusCache[cell.fullPath] = DEMO_STATUS[cell.fullPath] || {
+          preview: { status: 200 },
+          live: { status: 404 },
+        };
+        return;
+      }
+
+      try {
+        state.statusCache[cell.fullPath] = await state.client.getStatus(cell.fullPath);
+      } catch {
+        state.statusCache[cell.fullPath] = { preview: null, live: null };
+      }
+    }),
+  );
+
+  render();
+}
+
+async function loadSiteData(initialRawPath = '') {
+  state.statusCache = {};
+
+  if (state.mode === 'demo') {
+    const locales = discoverLocales(DEMO_ROOT_ENTRIES);
+    const { canonicalPaths, matrix, statsByLocale } = buildCoverageMatrix(
+      locales,
+      DEMO_PAGES_BY_LOCALE,
+    );
+    state.locales = locales;
+    state.canonicalPaths = canonicalPaths;
+    state.matrix = matrix;
+    state.statsByLocale = statsByLocale;
+  } else {
+    const rootEntries = await state.client.list('');
+    const nestedByRegion = {};
+    const regionCandidates = rootEntries.filter(
+      (e) => !e.ext && e.name && isRegionSegment(e.name),
+    );
+    await Promise.all(
+      regionCandidates.map(async (entry) => {
+        try {
+          nestedByRegion[entry.name.toLowerCase()] = await state.client.list(entry.name);
+        } catch {
+          // ignore inaccessible folders
+        }
+      }),
+    );
+
+    const locales = discoverLocales(rootEntries, nestedByRegion);
+    const pagesByLocale = {};
+    await Promise.all(
+      locales.map(async (loc) => {
+        pagesByLocale[loc.id] = await state.client.listPagesRecursive(loc.prefix);
+      }),
+    );
+
+    const { canonicalPaths, matrix, statsByLocale } = buildCoverageMatrix(locales, pagesByLocale);
+    state.locales = locales;
+    state.canonicalPaths = canonicalPaths;
+    state.matrix = matrix;
+    state.statsByLocale = statsByLocale;
+  }
+
+  // Match the currently open page in EW canvas (if provided)
+  if (initialRawPath) {
+    const { locale, relativePath } = splitLocalePath(initialRawPath, state.locales);
+    if (locale) state.activeLocale = locale;
+    if (state.matrix[relativePath]) {
+      state.activeCanonicalPath = relativePath;
+      state.activeFullPath = state.matrix[relativePath][state.activeLocale]?.fullPath
+        || `${state.activeLocale}/${relativePath}`;
+    }
+  }
+
+  if (!state.activeLocale && state.locales.length > 0) {
+    state.activeLocale = state.locales[0].id;
+  }
+  if (!state.activeCanonicalPath && state.canonicalPaths.length > 0) {
+    [state.activeCanonicalPath] = state.canonicalPaths;
+  }
+  if (state.activeCanonicalPath && state.activeLocale) {
+    const cell = state.matrix[state.activeCanonicalPath]?.[state.activeLocale];
+    state.activeFullPath = cell?.fullPath || `${state.activeLocale}/${state.activeCanonicalPath}`;
+  }
+
+  render();
+  if (state.activeCanonicalPath) {
+    await fetchStatusForCanonicalPath(state.activeCanonicalPath);
+  }
+}
+
+async function handleCopyAndOpen(targetLocaleId, relPath) {
+  const sourceLocaleId = state.matrix[relPath]?.[state.activeLocale]?.exists
+    ? state.activeLocale
+    : state.locales.find((l) => state.matrix[relPath]?.[l.id]?.exists)?.id;
+
+  const sourceCell = sourceLocaleId ? state.matrix[relPath]?.[sourceLocaleId] : null;
+  const targetCell = state.matrix[relPath]?.[targetLocaleId];
+
+  if (!sourceCell?.exists || !targetCell) {
+    showToast('No source page available to copy from.');
+    return;
+  }
+
+  state.busyKey = `copy:${targetCell.fullPath}`;
+  render();
+
+  try {
+    if (state.mode !== 'demo') {
+      await state.client.copyPage(sourceCell.fullPath, targetCell.fullPath);
+    }
+
+    targetCell.exists = true;
+    targetCell.lastModified = Date.now();
+    const stat = state.statsByLocale[targetLocaleId];
+    if (stat) {
+      stat.present += 1;
+      stat.missing = Math.max(0, stat.missing - 1);
+      stat.percent = stat.total > 0 ? Math.round((stat.present / stat.total) * 100) : 100;
+    }
+    state.statusCache[targetCell.fullPath] = { preview: { status: 404 }, live: { status: 404 } };
+
+    // Open the newly created locale page directly in the EW content area
+    openInEWCanvas(targetCell.fullPath);
+  } catch (err) {
+    showToast(`Copy failed: ${err.message}`);
+  } finally {
+    state.busyKey = null;
+    render();
+  }
+}
+
+async function handlePreview(fullPath) {
+  state.busyKey = `preview:${fullPath}`;
+  render();
+  try {
+    if (state.mode === 'demo') {
+      const prev = state.statusCache[fullPath] || {};
+      state.statusCache[fullPath] = {
+        ...prev,
+        preview: { status: 200, lastModified: new Date().toUTCString() },
+      };
+      showToast(`Previewed /${fullPath} (demo)`);
+    } else {
+      await state.client.preview(fullPath);
+      state.statusCache[fullPath] = await state.client.getStatus(fullPath);
+      showToast(`Preview updated for /${fullPath}`);
+    }
+  } catch (err) {
+    showToast(`Preview failed: ${err.message}`);
+  } finally {
+    state.busyKey = null;
+    render();
+  }
+}
+
+async function handlePublish(fullPath) {
+  state.busyKey = `publish:${fullPath}`;
+  render();
+  try {
+    if (state.mode === 'demo') {
+      state.statusCache[fullPath] = {
+        preview: { status: 200, lastModified: new Date().toUTCString() },
+        live: { status: 200, lastModified: new Date().toUTCString() },
+      };
+      showToast(`Published /${fullPath} (demo)`);
+    } else {
+      await state.client.publish(fullPath);
+      state.statusCache[fullPath] = await state.client.getStatus(fullPath);
+      showToast(`Published /${fullPath}`);
+    }
+  } catch (err) {
+    showToast(`Publish failed: ${err.message}`);
+  } finally {
+    state.busyKey = null;
+    render();
+  }
+}
+
+function handleCompare(fullPath) {
+  const baseline = `/${state.org}/${state.repo}/${normalizePath(fullPath)}`;
+  if (state.mode === 'ew' && state.actions?.openComparison) {
+    state.actions.openComparison({ candidate: 'document', baseline });
+    showToast(`Comparing current page against /${fullPath}`);
+  } else {
+    showToast(`Compare with ${baseline} (works inside EW canvas)`);
+  }
+}
+
+function buildLocalesList() {
+  const frag = document.createDocumentFragment();
+  const relPath = state.activeCanonicalPath;
+  const row = state.matrix[relPath];
+
+  if (!relPath || !row) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.innerHTML = '<h3>No page selected</h3><p>Open a page in Experience Workspace or pick one from the Pages tab.</p>';
+    frag.append(empty);
+    return frag;
+  }
+
+  const q = state.searchQuery.trim().toLowerCase();
+  const visibleLocales = state.locales.filter(
+    (loc) => !q || loc.id.toLowerCase().includes(q) || loc.label.toLowerCase().includes(q),
+  );
+
+  const presentCount = state.locales.filter((l) => row[l.id]?.exists).length;
+  const heading = document.createElement('div');
+  heading.className = 'rail-section-label';
+  heading.innerHTML = `<span>Locales for this page</span><span>${presentCount}/${state.locales.length}</span>`;
+  frag.append(heading);
+
+  for (const loc of visibleLocales) {
+    const cell = row[loc.id];
+    const isCurrent = cell.fullPath === state.activeFullPath;
+    const statusEntry = state.statusCache[cell.fullPath];
+    const badge = getStatusBadge(cell, statusEntry);
+
+    const card = document.createElement('div');
+    card.className = `locale-row${isCurrent ? ' current' : ''}${cell.exists ? '' : ' missing'}`;
+
+    const mainBtn = document.createElement('button');
+    mainBtn.type = 'button';
+    mainBtn.className = 'locale-row-main';
+    mainBtn.disabled = !cell.exists;
+    mainBtn.title = cell.exists
+      ? `Open /${cell.fullPath} in Experience Workspace`
+      : `Page does not exist in ${loc.id} yet`;
+
+    mainBtn.innerHTML = `
+      <div class="locale-row-info">
+        <div class="locale-row-top">
+          <span class="locale-code">${loc.id}</span>
+          <span class="locale-name">${loc.label}</span>
+        </div>
+        <div class="locale-path">/${cell.fullPath}</div>
+      </div>
+      <span class="badge ${isCurrent ? 'badge-current' : badge.cls}">
+        ${isCurrent ? 'Viewing' : badge.label}
+      </span>
+    `;
+
+    if (cell.exists) {
+      mainBtn.addEventListener('click', () => openInEWCanvas(cell.fullPath));
+    }
+    card.append(mainBtn);
+
+    const actionsRow = document.createElement('div');
+    actionsRow.className = 'locale-row-actions';
+
+    if (cell.exists) {
+      if (!isCurrent) {
+        const openBtn = document.createElement('button');
+        openBtn.type = 'button';
+        openBtn.className = 'btn btn-primary';
+        openBtn.textContent = 'Open';
+        openBtn.addEventListener('click', () => openInEWCanvas(cell.fullPath));
+        actionsRow.append(openBtn);
+      }
+
+      const prevBtn = document.createElement('button');
+      prevBtn.type = 'button';
+      prevBtn.className = 'btn';
+      prevBtn.disabled = state.busyKey === `preview:${cell.fullPath}`;
+      prevBtn.textContent = prevBtn.disabled ? 'Previewing…' : 'Preview';
+      prevBtn.addEventListener('click', () => handlePreview(cell.fullPath));
+      actionsRow.append(prevBtn);
+
+      const pubBtn = document.createElement('button');
+      pubBtn.type = 'button';
+      pubBtn.className = 'btn';
+      pubBtn.disabled = state.busyKey === `publish:${cell.fullPath}`;
+      pubBtn.textContent = pubBtn.disabled ? 'Publishing…' : 'Publish';
+      pubBtn.addEventListener('click', () => handlePublish(cell.fullPath));
+      actionsRow.append(pubBtn);
+
+      if (!isCurrent && (state.mode === 'demo' || state.actions?.openComparison)) {
+        const cmpBtn = document.createElement('button');
+        cmpBtn.type = 'button';
+        cmpBtn.className = 'btn';
+        cmpBtn.textContent = 'Compare';
+        cmpBtn.addEventListener('click', () => handleCompare(cell.fullPath));
+        actionsRow.append(cmpBtn);
+      }
+    } else {
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'btn btn-primary';
+      copyBtn.disabled = state.busyKey === `copy:${cell.fullPath}`;
+      copyBtn.textContent = copyBtn.disabled
+        ? 'Copying…'
+        : `Copy from ${state.activeLocale || 'base'} & Open`;
+      copyBtn.addEventListener('click', () => handleCopyAndOpen(loc.id, relPath));
+      actionsRow.append(copyBtn);
+    }
+
+    card.append(actionsRow);
+    frag.append(card);
+  }
+
+  return frag;
+}
+
+function buildPagesList() {
+  const frag = document.createDocumentFragment();
+  const q = state.searchQuery.trim().toLowerCase();
+  const filtered = state.canonicalPaths.filter((p) => !q || p.toLowerCase().includes(q));
+
+  const heading = document.createElement('div');
+  heading.className = 'rail-section-label';
+  heading.innerHTML = `<span>Site pages (${state.activeLocale})</span><span>${filtered.length}</span>`;
+  frag.append(heading);
+
+  for (const relPath of filtered) {
+    const row = state.matrix[relPath];
+    const presentCount = state.locales.filter((l) => row[l.id]?.exists).length;
+    const isActive = relPath === state.activeCanonicalPath;
+    const targetCell = row[state.activeLocale]?.exists
+      ? row[state.activeLocale]
+      : state.locales.map((l) => row[l.id]).find((c) => c?.exists);
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `tree-item${isActive ? ' active' : ''}`;
+    btn.innerHTML = `
+      <span class="tree-path">/${relPath === 'index' ? '' : relPath}</span>
+      <span class="badge ${presentCount === state.locales.length ? 'badge-live' : 'badge-draft'}">
+        ${presentCount}/${state.locales.length}
+      </span>
+    `;
+    btn.addEventListener('click', () => {
+      state.activeTab = 'locales';
+      if (targetCell) {
+        openInEWCanvas(targetCell.fullPath);
+      } else {
+        state.activeCanonicalPath = relPath;
+        render();
+      }
+    });
+    frag.append(btn);
+  }
+
+  return frag;
+}
+
+function buildRailPanel() {
+  const rail = document.createElement('div');
+  rail.className = 'rail-app';
+
+  // Header
+  const header = document.createElement('header');
+  header.className = 'rail-header';
+
+  const titleRow = document.createElement('div');
+  titleRow.className = 'rail-title-row';
+  titleRow.innerHTML = `<h1 class="rail-title">🌐 Locales</h1>`;
+
+  const rightMeta = document.createElement('div');
+  rightMeta.style.display = 'flex';
+  rightMeta.style.gap = '6px';
+  rightMeta.style.alignItems = 'center';
+
+  if (state.mode === 'demo') {
+    const demoBadge = document.createElement('span');
+    demoBadge.className = 'badge badge-demo';
+    demoBadge.textContent = 'Demo';
+    rightMeta.append(demoBadge);
+  }
+
+  const refreshBtn = document.createElement('button');
+  refreshBtn.type = 'button';
+  refreshBtn.className = 'btn';
+  refreshBtn.textContent = '↻';
+  refreshBtn.title = 'Refresh locales & status';
+  refreshBtn.addEventListener('click', () => {
+    loadSiteData(state.activeFullPath).catch((err) => showToast(`Refresh failed: ${err.message}`));
+  });
+  rightMeta.append(refreshBtn);
+  titleRow.append(rightMeta);
+  header.append(titleRow);
+
+  // Current page context pill
+  if (state.activeFullPath) {
+    const ctx = document.createElement('div');
+    ctx.className = 'rail-context';
+    ctx.innerHTML = `
+      <span class="rail-context-path" title="/${state.activeFullPath}">/${state.activeFullPath}</span>
+      <span>${state.activeLocale}</span>
+    `;
+    header.append(ctx);
+  }
+
+  // Tabs
+  const tabs = document.createElement('div');
+  tabs.className = 'rail-tabs';
+
+  const locTab = document.createElement('button');
+  locTab.type = 'button';
+  locTab.className = `rail-tab${state.activeTab === 'locales' ? ' active' : ''}`;
+  locTab.textContent = 'Locales';
+  locTab.addEventListener('click', () => {
+    state.activeTab = 'locales';
+    state.searchQuery = '';
+    render();
+  });
+
+  const pagesTab = document.createElement('button');
+  pagesTab.type = 'button';
+  pagesTab.className = `rail-tab${state.activeTab === 'pages' ? ' active' : ''}`;
+  pagesTab.textContent = 'All Pages';
+  pagesTab.addEventListener('click', () => {
+    state.activeTab = 'pages';
+    state.searchQuery = '';
+    render();
+  });
+
+  tabs.append(locTab, pagesTab);
+  header.append(tabs);
+  rail.append(header);
+
+  // Search bar
+  const searchRow = document.createElement('div');
+  searchRow.className = 'rail-search-row';
+  const input = document.createElement('input');
+  input.type = 'search';
+  input.className = 'input';
+  input.placeholder = state.activeTab === 'locales' ? 'Filter locales…' : 'Filter pages…';
+  input.value = state.searchQuery;
+  input.addEventListener('input', (e) => {
+    state.searchQuery = e.target.value;
+    render();
+  });
+  searchRow.append(input);
+  rail.append(searchRow);
+
+  // Body
+  const body = document.createElement('div');
+  body.className = 'rail-body';
+
+  if (state.mode === 'loading') {
+    body.innerHTML = '<div class="empty-state"><h3>Loading locales…</h3><p>Reading site structure from Experience Workspace.</p></div>';
+  } else if (state.locales.length === 0) {
+    body.innerHTML = '<div class="empty-state"><h3>No locale folders found</h3><p>Expected folders such as <code>/en</code>, <code>/de-de</code>, or <code>/ch/fr</code>.</p></div>';
+  } else if (state.activeTab === 'locales') {
+    body.append(buildLocalesList());
+  } else {
+    body.append(buildPagesList());
+  }
+
+  rail.append(body);
+  return rail;
+}
+
+/**
+ * In standalone local preview (outside an EW iframe), renders a simulated
+ * Experience Workspace content canvas on the left and docks our right-rail
+ * extension on the right so clicking any locale updates the content area live.
+ */
+function buildStandaloneSimulator(railPanel) {
+  const shell = document.createElement('div');
+  shell.className = 'ew-sim-shell';
+
+  const canvas = document.createElement('section');
+  canvas.className = 'ew-sim-canvas';
+
+  const hashUrl = `da.live/edit#/${state.org}/${state.repo}/${state.activeFullPath}`;
+  const locObj = state.locales.find((l) => l.id === state.activeLocale);
+  const preview = DEMO_PAGE_PREVIEW[state.activeFullPath] || {
+    heading: `/${state.activeFullPath}`,
+    lead: `Localized document content for ${locObj?.label || state.activeLocale}. Click another locale in the right rail to switch the Experience Workspace content area.`,
+    cta: 'Edit block',
+  };
+  const cell = state.matrix[state.activeCanonicalPath]?.[state.activeLocale];
+  const badge = getStatusBadge(cell, state.statusCache[state.activeFullPath]);
+
+  canvas.innerHTML = `
+    <div class="ew-sim-bar">
+      <strong>Experience Workspace Canvas (Local Simulator)</strong>
+      <span class="ew-sim-hash">${hashUrl}</span>
+    </div>
+    <div class="ew-sim-doc-wrap">
+      <article class="ew-sim-doc">
+        <div class="ew-sim-doc-meta">
+          <span class="badge badge-current">${state.activeLocale}</span>
+          <span>${locObj?.label || ''}</span>
+          <span class="badge ${badge.cls}">${badge.label}</span>
+        </div>
+        <h1>${preview.heading}</h1>
+        <p>${preview.lead}</p>
+        <span class="ew-sim-cta">${preview.cta}</span>
+      </article>
+    </div>
+  `;
+
+  const railFrame = document.createElement('aside');
+  railFrame.className = 'ew-sim-rail-frame';
+  railFrame.append(railPanel);
+
+  shell.append(canvas, railFrame);
+  return shell;
+}
+
+function render() {
+  const root = document.getElementById('app');
+  if (!root) return;
+  root.innerHTML = '';
+
+  const railPanel = buildRailPanel();
+  if (state.mode === 'demo') {
+    root.append(buildStandaloneSimulator(railPanel));
+  } else {
+    root.append(railPanel);
+  }
+}
+
+async function init() {
+  render();
+  const sdk = await resolveSDK();
+  const org = sdk?.context?.org ?? sdk?.project?.org;
+  const repo = sdk?.context?.repo ?? sdk?.project?.repo;
+
+  if (sdk && org && repo) {
+    state.mode = 'ew';
+    state.org = org;
+    state.repo = repo;
+    state.ref = sdk.context?.ref ?? sdk.project?.ref ?? 'main';
+    state.token = sdk.token || '';
+    state.actions = sdk.actions || null;
+    state.client = new DAClient({
+      org: state.org,
+      repo: state.repo,
+      ref: state.ref,
+      token: state.token,
+    });
+
+    const initialPath = sdk.context?.path
+      ?? sdk.project?.path
+      ?? sdk.project?.pathname
+      ?? sdk.path
+      ?? '';
+
+    await loadSiteData(initialPath);
+  } else {
+    state.mode = 'demo';
+    state.org = DEMO_ORG;
+    state.repo = DEMO_REPO;
+    state.client = new DAClient({ org: DEMO_ORG, repo: DEMO_REPO });
+    await loadSiteData('en-us/index');
+  }
+}
+
+init().catch((err) => {
+  showToast(`Initialization error: ${err.message}`);
+});

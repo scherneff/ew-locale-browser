@@ -1,0 +1,15 @@
+{
+  "name": "ew-locale-browser",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Experience Workspace (DA) Language & Locale Browser App and Library Plugin for AEM Edge Delivery Services",
+  "type": "module",
+  "license": "Apache-2.0",
+  "scripts": {
+    "dev": "aem up --port 3000 --no-open",
+    "test": "node --test test/**/*.test.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
