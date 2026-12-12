@@ -73,6 +73,7 @@ const CACHE_PREFIX = 'ew-locale-browser:v1:';
 const LAST_SITE_KEY = `${CACHE_PREFIX}last-site`;
 const PENDING_PATH_KEY = `${CACHE_PREFIX}pending-path`;
 const UI_STATE_KEY = `${CACHE_PREFIX}ui-state`;
+const STACK_PAGE_PATH = 'drafts/locale-stack';
 
 function saveUiState() {
   try {
@@ -80,6 +81,8 @@ function saveUiState() {
       searchQuery: state.searchQuery,
       sortBy: state.sortBy,
       viewMode: state.viewMode,
+      lastCanonicalPath: state.activeCanonicalPath,
+      lastLocale: state.activeLocale,
     }));
   } catch {
     // ignore
@@ -94,6 +97,12 @@ function restoreUiState() {
     if (typeof saved.searchQuery === 'string') state.searchQuery = saved.searchQuery;
     if (typeof saved.sortBy === 'string') state.sortBy = saved.sortBy;
     if (saved.viewMode === 'list' || saved.viewMode === 'stacked') state.viewMode = saved.viewMode;
+    if (typeof saved.lastCanonicalPath === 'string' && saved.lastCanonicalPath) {
+      state.activeCanonicalPath = saved.lastCanonicalPath;
+    }
+    if (typeof saved.lastLocale === 'string' && saved.lastLocale) {
+      state.activeLocale = saved.lastLocale;
+    }
   } catch {
     // ignore
   }
@@ -185,8 +194,11 @@ function openInEWCanvas(fullPath) {
   const { locale, relativePath } = splitLocalePath(clean, state.locales);
 
   state.activeFullPath = clean;
-  if (locale) state.activeLocale = locale;
-  state.activeCanonicalPath = relativePath;
+  if (clean !== STACK_PAGE_PATH) {
+    if (locale) state.activeLocale = locale;
+    state.activeCanonicalPath = relativePath;
+    saveUiState();
+  }
 
   const targetHash = `/${state.org}/${state.repo}/${clean}`;
 
@@ -199,7 +211,76 @@ function openInEWCanvas(fullPath) {
   }
 
   render();
-  fetchStatusForCanonicalPath(relativePath);
+  if (clean !== STACK_PAGE_PATH) {
+    fetchStatusForCanonicalPath(relativePath);
+  }
+}
+
+/**
+ * Composes all currently filtered locales that exist in DA into a single
+ * stacked preview document (`drafts/locale-stack`) and opens it directly in
+ * Experience Workspace's native content area via `actions.setHash`.
+ */
+async function openStackedInEWCanvas() {
+  const relPath = state.activeCanonicalPath;
+  const row = state.matrix[relPath];
+  if (!relPath || !row) {
+    showToast('Select a page first.');
+    return;
+  }
+
+  const visibleLocales = getFilteredLocales(row);
+  const existing = visibleLocales.filter((loc) => row[loc.id]?.exists);
+
+  if (existing.length === 0) {
+    showToast('No existing locales match the current filter.');
+    return;
+  }
+
+  // Demo mode: toggle stacked canvas in the local simulator
+  if (state.mode === 'demo') {
+    state.viewMode = state.viewMode === 'stacked' ? 'list' : 'stacked';
+    saveUiState();
+    render();
+    return;
+  }
+
+  // Cap at 15 locales per stack so DA write + EW canvas render stay snappy
+  const toStack = existing.slice(0, 15);
+  state.busyKey = 'stack';
+  render();
+
+  try {
+    const sections = await Promise.all(
+      toStack.map(async (loc) => {
+        const cell = row[loc.id];
+        const rawHtml = await state.client.getSource(cell.fullPath);
+        const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
+        const main = doc.querySelector('main');
+        // Remove per-page .metadata blocks so they don't collide in the stacked preview
+        main?.querySelectorAll('.metadata').forEach((m) => m.closest('main > div')?.remove());
+        const innerSections = main ? main.innerHTML : '';
+        return `<div><p><strong>${loc.id}</strong> — ${loc.label} (<code>/${cell.fullPath}</code>)</p></div>${innerSections}`;
+      }),
+    );
+
+    const combinedHtml = [
+      '<body><header></header><main>',
+      ...sections,
+      `<div><div class="metadata"><div><div>title</div><div>Stacked Locales (${toStack.length}) — /${relPath}</div></div></div></div>`,
+      '</main><footer></footer></body>',
+    ].join('');
+
+    await state.client.putSource(STACK_PAGE_PATH, combinedHtml);
+    saveUiState();
+    openInEWCanvas(STACK_PAGE_PATH);
+    showToast(`Stacked ${toStack.length} filtered locale${toStack.length === 1 ? '' : 's'} in EW content area`);
+  } catch (err) {
+    showToast(`Stack view failed: ${err.message}`);
+  } finally {
+    state.busyKey = null;
+    render();
+  }
 }
 
 async function fetchStatusForCanonicalPath(relPath) {
@@ -919,11 +1000,7 @@ function renderBodyOnly() {
   } else if (state.locales.length === 0) {
     body.innerHTML = '<div class="empty-state"><h3>No locale folders found</h3><p>Expected folders such as <code>/en</code>, <code>/de-de</code>, or <code>/ch/fr</code>.</p></div>';
   } else if (state.activeTab === 'locales') {
-    if (state.mode === 'ew' && state.viewMode === 'stacked') {
-      body.append(buildStackedView());
-    } else {
-      body.append(buildLocalesList());
-    }
+    body.append(buildLocalesList());
   } else {
     body.append(buildPagesList());
   }
@@ -966,15 +1043,12 @@ function buildRailPanel() {
 
   const stackedBtn = document.createElement('button');
   stackedBtn.type = 'button';
-  stackedBtn.className = `btn${state.viewMode === 'stacked' ? ' btn-toggle-active' : ''}`;
-  stackedBtn.textContent = state.viewMode === 'stacked' ? '☰ List' : '▤ Stacked';
-  stackedBtn.title = state.viewMode === 'stacked'
-    ? 'Switch back to compact locale list'
-    : 'View all filtered locales stacked on top of each other';
+  stackedBtn.className = `btn${state.activeFullPath === STACK_PAGE_PATH || (state.mode === 'demo' && state.viewMode === 'stacked') ? ' btn-toggle-active' : ''}`;
+  stackedBtn.disabled = state.busyKey === 'stack';
+  stackedBtn.textContent = state.busyKey === 'stack' ? 'Stacking…' : '▤ Stack in EW';
+  stackedBtn.title = 'Render all currently filtered locales stacked vertically in the Experience Workspace content area';
   stackedBtn.addEventListener('click', () => {
-    state.viewMode = state.viewMode === 'stacked' ? 'list' : 'stacked';
-    saveUiState();
-    render();
+    openStackedInEWCanvas();
   });
   rightMeta.append(stackedBtn);
 
@@ -1085,11 +1159,7 @@ function buildRailPanel() {
   } else if (state.locales.length === 0) {
     body.innerHTML = '<div class="empty-state"><h3>No locale folders found</h3><p>Expected folders such as <code>/en</code>, <code>/de-de</code>, or <code>/ch/fr</code>.</p></div>';
   } else if (state.activeTab === 'locales') {
-    if (state.mode === 'ew' && state.viewMode === 'stacked') {
-      body.append(buildStackedView());
-    } else {
-      body.append(buildLocalesList());
-    }
+    body.append(buildLocalesList());
   } else {
     body.append(buildPagesList());
   }
@@ -1196,7 +1266,9 @@ function hydrateFromCacheSync() {
   state.statusCache = cached.statusCache || {};
 
   const pendingPath = readPendingPath();
-  if (pendingPath) {
+  if (pendingPath === STACK_PAGE_PATH) {
+    state.activeFullPath = STACK_PAGE_PATH;
+  } else if (pendingPath) {
     const { locale, relativePath } = splitLocalePath(pendingPath, state.locales);
     if (locale) state.activeLocale = locale;
     if (state.matrix[relativePath]) {
@@ -1254,6 +1326,13 @@ async function init() {
 
     if (sameSite) {
       // Already painted from cache — only update highlight if EW navigated elsewhere.
+      if (initialPath === STACK_PAGE_PATH) {
+        if (state.activeFullPath !== STACK_PAGE_PATH) {
+          state.activeFullPath = STACK_PAGE_PATH;
+          render();
+        }
+        return;
+      }
       if (initialPath && initialPath !== state.activeFullPath) {
         const { locale, relativePath } = splitLocalePath(initialPath, state.locales);
         if (locale) state.activeLocale = locale;
@@ -1261,6 +1340,7 @@ async function init() {
           state.activeCanonicalPath = relativePath;
           state.activeFullPath = state.matrix[relativePath][state.activeLocale]?.fullPath
             || initialPath;
+          saveUiState();
           render();
         }
       }
