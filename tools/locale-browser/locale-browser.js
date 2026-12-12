@@ -34,8 +34,10 @@ const state = {
   statsByLocale: {},
   statusCache: {},
   activeTab: 'locales', // 'locales' | 'pages'
+  viewMode: 'list', // 'list' | 'stacked'
   searchQuery: '',
   sortBy: 'default', // 'default' | 'code' | 'label' | 'status'
+  htmlCache: {}, // { [fullPath]: string } cached DA source HTML for stacked view
   busyKey: null,
 };
 
@@ -77,6 +79,7 @@ function saveUiState() {
     sessionStorage.setItem(UI_STATE_KEY, JSON.stringify({
       searchQuery: state.searchQuery,
       sortBy: state.sortBy,
+      viewMode: state.viewMode,
     }));
   } catch {
     // ignore
@@ -90,6 +93,7 @@ function restoreUiState() {
     const saved = JSON.parse(raw);
     if (typeof saved.searchQuery === 'string') state.searchQuery = saved.searchQuery;
     if (typeof saved.sortBy === 'string') state.sortBy = saved.sortBy;
+    if (saved.viewMode === 'list' || saved.viewMode === 'stacked') state.viewMode = saved.viewMode;
   } catch {
     // ignore
   }
@@ -396,6 +400,7 @@ async function handleCopyPage(
       }
     }
     state.statusCache[targetCell.fullPath] = { preview: { status: 404 }, live: { status: 404 } };
+    delete state.htmlCache[targetCell.fullPath];
     writeCache();
 
     // Open the newly created/updated locale page directly in the EW content area
@@ -496,6 +501,188 @@ function sortLocalesInMemory(locales, row) {
   return copy;
 }
 
+function getFilteredLocales(row) {
+  const q = state.searchQuery.trim().toLowerCase();
+  const filtered = q
+    ? state.locales
+      .map((loc) => ({ loc, score: scoreLocaleMatch(loc, q) }))
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => (b.score - a.score) || a.loc.id.localeCompare(b.loc.id))
+      .map((entry) => entry.loc)
+    : state.locales;
+  return q && state.sortBy === 'default'
+    ? filtered
+    : sortLocalesInMemory(filtered, row);
+}
+
+function getBaseLocaleId(row) {
+  if (row['en-us']?.exists) return 'en-us';
+  if (row.en?.exists) return 'en';
+  return state.locales.find((l) => row[l.id]?.exists)?.id || '';
+}
+
+function extractMainInnerHtml(rawHtml) {
+  try {
+    const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
+    const main = doc.querySelector('main');
+    return main ? main.innerHTML : rawHtml;
+  } catch {
+    return rawHtml;
+  }
+}
+
+async function loadStackedHtmlForLocales(locales, row) {
+  if (state.mode !== 'ew') return;
+  const toFetch = locales
+    .map((loc) => row[loc.id])
+    .filter((cell) => cell?.exists && !state.htmlCache[cell.fullPath])
+    .slice(0, 12); // cap concurrent fetches for responsiveness
+
+  if (toFetch.length === 0) return;
+
+  await Promise.allSettled(
+    toFetch.map(async (cell) => {
+      try {
+        const html = await state.client.getSource(cell.fullPath);
+        state.htmlCache[cell.fullPath] = extractMainInnerHtml(html);
+        const slot = document.querySelector(`[data-stacked-body="${CSS.escape(cell.fullPath)}"]`);
+        if (slot) slot.innerHTML = state.htmlCache[cell.fullPath];
+      } catch {
+        // leave fallback message
+      }
+    }),
+  );
+}
+
+function buildStackedView() {
+  const wrap = document.createElement('div');
+  wrap.className = 'stacked-list';
+
+  const relPath = state.activeCanonicalPath;
+  const row = state.matrix[relPath];
+  if (!relPath || !row) {
+    wrap.innerHTML = '<div class="empty-state"><h3>No page selected</h3><p>Open a page in Experience Workspace first.</p></div>';
+    return wrap;
+  }
+
+  const visibleLocales = getFilteredLocales(row);
+  if (visibleLocales.length === 0) {
+    wrap.innerHTML = `<div class="empty-state"><h3>No matching locales</h3><p>No locales match "${state.searchQuery}".</p></div>`;
+    return wrap;
+  }
+
+  const baseLocaleId = getBaseLocaleId(row);
+  const baseCell = baseLocaleId ? row[baseLocaleId] : null;
+
+  for (const loc of visibleLocales) {
+    const cell = row[loc.id];
+    const isCurrent = cell.fullPath === state.activeFullPath;
+    const statusEntry = state.statusCache[cell.fullPath];
+    const badge = getStatusBadge(cell, statusEntry);
+    const isOutdated = Boolean(
+      cell.exists
+      && baseCell?.exists
+      && loc.id !== baseLocaleId
+      && typeof baseCell.lastModified === 'number'
+      && typeof cell.lastModified === 'number'
+      && cell.lastModified < baseCell.lastModified,
+    );
+
+    const card = document.createElement('article');
+    card.className = `stacked-card${isCurrent ? ' current' : ''}${cell.exists ? '' : ' missing'}`;
+
+    const bar = document.createElement('div');
+    bar.className = 'stacked-card-bar';
+
+    const meta = document.createElement('div');
+    meta.className = 'stacked-card-meta';
+    meta.innerHTML = `
+      <span class="locale-code">${loc.id}</span>
+      <span class="locale-name">${loc.label}</span>
+      <span class="badge ${isCurrent ? 'badge-current' : badge.cls}">${isCurrent ? 'Viewing' : badge.label}</span>
+      ${isOutdated ? `<span class="locale-outdated" style="margin:0">⚠ Outdated vs ${baseLocaleId}</span>` : ''}
+    `;
+
+    const actions = document.createElement('div');
+    actions.className = 'stacked-card-actions';
+
+    if (cell.exists) {
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'btn';
+      openBtn.textContent = 'Edit in EW';
+      openBtn.addEventListener('click', () => openInEWCanvas(cell.fullPath));
+      actions.append(openBtn);
+
+      if (isOutdated) {
+        const sameAsBaseLang = Boolean(baseLocaleId)
+          && toTranslateLang(baseLocaleId).toLowerCase() === toTranslateLang(loc.id).toLowerCase();
+        const updBtn = document.createElement('button');
+        updBtn.type = 'button';
+        updBtn.className = 'btn';
+        updBtn.textContent = sameAsBaseLang ? 'Update' : 'Update & Translate';
+        updBtn.addEventListener('click', () => handleCopyPage(loc, relPath, {
+          translate: !sameAsBaseLang,
+          sourceLocaleId: baseLocaleId,
+          isUpdate: true,
+        }));
+        actions.append(updBtn);
+      }
+    } else {
+      const sourceLocaleId = row[state.activeLocale]?.exists ? state.activeLocale : baseLocaleId;
+      const sameLang = Boolean(sourceLocaleId)
+        && toTranslateLang(sourceLocaleId).toLowerCase() === toTranslateLang(loc.id).toLowerCase();
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'btn';
+      copyBtn.textContent = 'Copy';
+      copyBtn.addEventListener('click', () => handleCopyPage(loc, relPath, { translate: false }));
+      actions.append(copyBtn);
+
+      if (!sameLang) {
+        const trBtn = document.createElement('button');
+        trBtn.type = 'button';
+        trBtn.className = 'btn';
+        trBtn.textContent = 'Copy & Translate';
+        trBtn.addEventListener('click', () => handleCopyPage(loc, relPath, { translate: true }));
+        actions.append(trBtn);
+      }
+    }
+
+    bar.append(meta, actions);
+    card.append(bar);
+
+    const body = document.createElement('div');
+    body.className = 'stacked-card-body';
+    body.setAttribute('data-stacked-body', cell.fullPath);
+
+    if (!cell.exists) {
+      body.innerHTML = `<p style="color:var(--text-muted);margin:0">Content does not exist yet at <code>/${cell.fullPath}</code>.</p>`;
+    } else if (state.mode === 'demo') {
+      const preview = DEMO_PAGE_PREVIEW[cell.fullPath] || {
+        heading: `/${cell.fullPath}`,
+        lead: `Localized document content for ${loc.label}.`,
+        cta: 'Learn more',
+      };
+      body.innerHTML = `
+        <h2>${preview.heading}</h2>
+        <p>${preview.lead}</p>
+        <span class="ew-sim-cta">${preview.cta}</span>
+      `;
+    } else if (state.htmlCache[cell.fullPath]) {
+      body.innerHTML = state.htmlCache[cell.fullPath];
+    } else {
+      body.innerHTML = `<p style="color:var(--text-muted);margin:0">Loading content for <code>/${cell.fullPath}</code>…</p>`;
+    }
+
+    card.append(body);
+    wrap.append(card);
+  }
+
+  loadStackedHtmlForLocales(visibleLocales, row);
+  return wrap;
+}
+
 function buildLocalesList() {
   const frag = document.createDocumentFragment();
   const relPath = state.activeCanonicalPath;
@@ -510,16 +697,7 @@ function buildLocalesList() {
   }
 
   const q = state.searchQuery.trim().toLowerCase();
-  const filtered = q
-    ? state.locales
-      .map((loc) => ({ loc, score: scoreLocaleMatch(loc, q) }))
-      .filter((entry) => entry.score > 0)
-      .sort((a, b) => (b.score - a.score) || a.loc.id.localeCompare(b.loc.id))
-      .map((entry) => entry.loc)
-    : state.locales;
-  const visibleLocales = q && state.sortBy === 'default'
-    ? filtered
-    : sortLocalesInMemory(filtered, row);
+  const visibleLocales = getFilteredLocales(row);
 
   const presentCount = state.locales.filter((l) => row[l.id]?.exists).length;
   const heading = document.createElement('div');
@@ -741,9 +919,24 @@ function renderBodyOnly() {
   } else if (state.locales.length === 0) {
     body.innerHTML = '<div class="empty-state"><h3>No locale folders found</h3><p>Expected folders such as <code>/en</code>, <code>/de-de</code>, or <code>/ch/fr</code>.</p></div>';
   } else if (state.activeTab === 'locales') {
-    body.append(buildLocalesList());
+    if (state.mode === 'ew' && state.viewMode === 'stacked') {
+      body.append(buildStackedView());
+    } else {
+      body.append(buildLocalesList());
+    }
   } else {
     body.append(buildPagesList());
+  }
+
+  // In standalone simulator mode, keep the left content canvas synced when stacked view is active
+  const simDocWrap = document.getElementById('ew-sim-doc-wrap');
+  if (state.mode === 'demo' && simDocWrap) {
+    simDocWrap.innerHTML = '';
+    if (state.viewMode === 'stacked') {
+      simDocWrap.append(buildStackedView());
+    } else {
+      simDocWrap.append(buildSingleDemoDoc());
+    }
   }
 }
 
@@ -770,6 +963,20 @@ function buildRailPanel() {
     demoBadge.textContent = 'Demo';
     rightMeta.append(demoBadge);
   }
+
+  const stackedBtn = document.createElement('button');
+  stackedBtn.type = 'button';
+  stackedBtn.className = `btn${state.viewMode === 'stacked' ? ' btn-toggle-active' : ''}`;
+  stackedBtn.textContent = state.viewMode === 'stacked' ? '☰ List' : '▤ Stacked';
+  stackedBtn.title = state.viewMode === 'stacked'
+    ? 'Switch back to compact locale list'
+    : 'View all filtered locales stacked on top of each other';
+  stackedBtn.addEventListener('click', () => {
+    state.viewMode = state.viewMode === 'stacked' ? 'list' : 'stacked';
+    saveUiState();
+    render();
+  });
+  rightMeta.append(stackedBtn);
 
   const refreshBtn = document.createElement('button');
   refreshBtn.type = 'button';
@@ -878,13 +1085,42 @@ function buildRailPanel() {
   } else if (state.locales.length === 0) {
     body.innerHTML = '<div class="empty-state"><h3>No locale folders found</h3><p>Expected folders such as <code>/en</code>, <code>/de-de</code>, or <code>/ch/fr</code>.</p></div>';
   } else if (state.activeTab === 'locales') {
-    body.append(buildLocalesList());
+    if (state.mode === 'ew' && state.viewMode === 'stacked') {
+      body.append(buildStackedView());
+    } else {
+      body.append(buildLocalesList());
+    }
   } else {
     body.append(buildPagesList());
   }
 
   rail.append(body);
   return rail;
+}
+
+function buildSingleDemoDoc() {
+  const locObj = state.locales.find((l) => l.id === state.activeLocale);
+  const preview = DEMO_PAGE_PREVIEW[state.activeFullPath] || {
+    heading: `/${state.activeFullPath}`,
+    lead: `Localized document content for ${locObj?.label || state.activeLocale}. Click another locale in the right rail to switch the Experience Workspace content area.`,
+    cta: 'Edit block',
+  };
+  const cell = state.matrix[state.activeCanonicalPath]?.[state.activeLocale];
+  const badge = getStatusBadge(cell, state.statusCache[state.activeFullPath]);
+
+  const article = document.createElement('article');
+  article.className = 'ew-sim-doc';
+  article.innerHTML = `
+    <div class="ew-sim-doc-meta">
+      <span class="badge badge-current">${state.activeLocale}</span>
+      <span>${locObj?.label || ''}</span>
+      <span class="badge ${badge.cls}">${badge.label}</span>
+    </div>
+    <h1>${preview.heading}</h1>
+    <p>${preview.lead}</p>
+    <span class="ew-sim-cta">${preview.cta}</span>
+  `;
+  return article;
 }
 
 /**
@@ -899,34 +1135,27 @@ function buildStandaloneSimulator(railPanel) {
   const canvas = document.createElement('section');
   canvas.className = 'ew-sim-canvas';
 
-  const hashUrl = `da.live/edit#/${state.org}/${state.repo}/${state.activeFullPath}`;
-  const locObj = state.locales.find((l) => l.id === state.activeLocale);
-  const preview = DEMO_PAGE_PREVIEW[state.activeFullPath] || {
-    heading: `/${state.activeFullPath}`,
-    lead: `Localized document content for ${locObj?.label || state.activeLocale}. Click another locale in the right rail to switch the Experience Workspace content area.`,
-    cta: 'Edit block',
-  };
-  const cell = state.matrix[state.activeCanonicalPath]?.[state.activeLocale];
-  const badge = getStatusBadge(cell, state.statusCache[state.activeFullPath]);
+  const hashUrl = state.viewMode === 'stacked'
+    ? `Stacked view (${getFilteredLocales(state.matrix[state.activeCanonicalPath] || {}).length} filtered locales)`
+    : `da.live/edit#/${state.org}/${state.repo}/${state.activeFullPath}`;
 
-  canvas.innerHTML = `
-    <div class="ew-sim-bar">
-      <strong>Experience Workspace Canvas (Local Simulator)</strong>
-      <span class="ew-sim-hash">${hashUrl}</span>
-    </div>
-    <div class="ew-sim-doc-wrap">
-      <article class="ew-sim-doc">
-        <div class="ew-sim-doc-meta">
-          <span class="badge badge-current">${state.activeLocale}</span>
-          <span>${locObj?.label || ''}</span>
-          <span class="badge ${badge.cls}">${badge.label}</span>
-        </div>
-        <h1>${preview.heading}</h1>
-        <p>${preview.lead}</p>
-        <span class="ew-sim-cta">${preview.cta}</span>
-      </article>
-    </div>
+  const bar = document.createElement('div');
+  bar.className = 'ew-sim-bar';
+  bar.innerHTML = `
+    <strong>Experience Workspace Canvas (Local Simulator)</strong>
+    <span class="ew-sim-hash">${hashUrl}</span>
   `;
+  canvas.append(bar);
+
+  const docWrap = document.createElement('div');
+  docWrap.id = 'ew-sim-doc-wrap';
+  docWrap.className = 'ew-sim-doc-wrap';
+  if (state.viewMode === 'stacked') {
+    docWrap.append(buildStackedView());
+  } else {
+    docWrap.append(buildSingleDemoDoc());
+  }
+  canvas.append(docWrap);
 
   const railFrame = document.createElement('aside');
   railFrame.className = 'ew-sim-rail-frame';
