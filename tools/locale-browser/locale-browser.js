@@ -33,6 +33,7 @@ const state = {
   statusCache: {},
   activeTab: 'locales', // 'locales' | 'pages'
   searchQuery: '',
+  sortBy: 'default', // 'default' | 'code' | 'label' | 'status'
   busyKey: null,
 };
 
@@ -181,26 +182,43 @@ async function fetchStatusForCanonicalPath(relPath) {
 
   if (uncached.length === 0) return;
 
-  await Promise.all(
-    uncached.map(async (cell) => {
+  const CONCURRENCY = 6;
+  let idx = 0;
+
+  async function worker() {
+    while (idx < uncached.length) {
+      const cell = uncached[idx];
+      idx += 1;
+
       if (state.mode === 'demo') {
         state.statusCache[cell.fullPath] = DEMO_STATUS[cell.fullPath] || {
           preview: { status: 200 },
           live: { status: 404 },
         };
-        return;
+      } else {
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          state.statusCache[cell.fullPath] = await state.client.getStatus(cell.fullPath);
+        } catch {
+          state.statusCache[cell.fullPath] = { preview: null, live: null };
+        }
       }
 
-      try {
-        state.statusCache[cell.fullPath] = await state.client.getStatus(cell.fullPath);
-      } catch {
-        state.statusCache[cell.fullPath] = { preview: null, live: null };
+      // Update just this locale's badge in place (no full DOM wipe or focus loss)
+      const badgeEl = document.querySelector(`[data-status-path="${CSS.escape(cell.fullPath)}"]`);
+      if (badgeEl && cell.fullPath !== state.activeFullPath) {
+        const b = getStatusBadge(cell, state.statusCache[cell.fullPath]);
+        badgeEl.className = `badge ${b.cls}`;
+        badgeEl.textContent = b.label;
       }
-    }),
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(CONCURRENCY, uncached.length) }, () => worker()),
   );
 
   writeCache();
-  render();
 }
 
 async function loadSiteData(initialRawPath = '', { force = false } = {}) {
@@ -388,6 +406,29 @@ function handleCompare(fullPath) {
   }
 }
 
+function sortLocalesInMemory(locales, row) {
+  const copy = [...locales];
+  if (state.sortBy === 'code') {
+    return copy.sort((a, b) => a.id.localeCompare(b.id));
+  }
+  if (state.sortBy === 'label') {
+    return copy.sort((a, b) => a.label.localeCompare(b.label));
+  }
+  if (state.sortBy === 'status') {
+    const rank = (loc) => {
+      const cell = row[loc.id];
+      if (!cell?.exists) return 4;
+      if (cell.fullPath === state.activeFullPath) return 0;
+      const st = state.statusCache[cell.fullPath];
+      if (st?.live?.status === 200) return 1;
+      if (st?.preview?.status === 200) return 2;
+      return 3;
+    };
+    return copy.sort((a, b) => (rank(a) - rank(b)) || a.id.localeCompare(b.id));
+  }
+  return copy;
+}
+
 function buildLocalesList() {
   const frag = document.createDocumentFragment();
   const relPath = state.activeCanonicalPath;
@@ -402,15 +443,24 @@ function buildLocalesList() {
   }
 
   const q = state.searchQuery.trim().toLowerCase();
-  const visibleLocales = state.locales.filter(
+  const filtered = state.locales.filter(
     (loc) => !q || loc.id.toLowerCase().includes(q) || loc.label.toLowerCase().includes(q),
   );
+  const visibleLocales = sortLocalesInMemory(filtered, row);
 
   const presentCount = state.locales.filter((l) => row[l.id]?.exists).length;
   const heading = document.createElement('div');
   heading.className = 'rail-section-label';
-  heading.innerHTML = `<span>Locales for this page</span><span>${presentCount}/${state.locales.length}</span>`;
+  heading.innerHTML = `<span>${q ? `Matches (${visibleLocales.length})` : 'Locales for this page'}</span><span>${presentCount}/${state.locales.length}</span>`;
   frag.append(heading);
+
+  if (visibleLocales.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.innerHTML = `<h3>No matching locales</h3><p>No locales match "${q}".</p>`;
+    frag.append(empty);
+    return frag;
+  }
 
   for (const loc of visibleLocales) {
     const cell = row[loc.id];
@@ -437,7 +487,7 @@ function buildLocalesList() {
         </div>
         <div class="locale-path">/${cell.fullPath}</div>
       </div>
-      <span class="badge ${isCurrent ? 'badge-current' : badge.cls}">
+      <span class="badge ${isCurrent ? 'badge-current' : badge.cls}" data-status-path="${cell.fullPath}">
         ${isCurrent ? 'Viewing' : badge.label}
       </span>
     `;
@@ -545,6 +595,24 @@ function buildPagesList() {
   return frag;
 }
 
+function renderBodyOnly() {
+  const body = document.getElementById('rail-body');
+  if (!body) {
+    render();
+    return;
+  }
+  body.innerHTML = '';
+  if (state.mode === 'loading') {
+    body.innerHTML = '<div class="empty-state"><h3>Loading locales…</h3><p>Reading site structure from Experience Workspace.</p></div>';
+  } else if (state.locales.length === 0) {
+    body.innerHTML = '<div class="empty-state"><h3>No locale folders found</h3><p>Expected folders such as <code>/en</code>, <code>/de-de</code>, or <code>/ch/fr</code>.</p></div>';
+  } else if (state.activeTab === 'locales') {
+    body.append(buildLocalesList());
+  } else {
+    body.append(buildPagesList());
+  }
+}
+
 function buildRailPanel() {
   const rail = document.createElement('div');
   rail.className = 'rail-app';
@@ -631,23 +699,42 @@ function buildRailPanel() {
   header.append(tabs);
   rail.append(header);
 
-  // Search bar
+  // Search & Sort bar (persistent — typing only updates #rail-body, never loses focus!)
   const searchRow = document.createElement('div');
   searchRow.className = 'rail-search-row';
   const input = document.createElement('input');
   input.type = 'search';
   input.className = 'input';
-  input.placeholder = state.activeTab === 'locales' ? 'Filter locales…' : 'Filter pages…';
+  input.placeholder = state.activeTab === 'locales' ? 'Search locales (e.g. de, Japan)…' : 'Filter pages…';
   input.value = state.searchQuery;
   input.addEventListener('input', (e) => {
     state.searchQuery = e.target.value;
-    render();
+    renderBodyOnly();
   });
   searchRow.append(input);
+
+  if (state.activeTab === 'locales') {
+    const sortSelect = document.createElement('select');
+    sortSelect.className = 'select';
+    sortSelect.title = 'Sort locales';
+    sortSelect.innerHTML = `
+      <option value="default">Default</option>
+      <option value="code">Code A–Z</option>
+      <option value="label">Language A–Z</option>
+      <option value="status">Status</option>
+    `;
+    sortSelect.value = state.sortBy;
+    sortSelect.addEventListener('change', (e) => {
+      state.sortBy = e.target.value;
+      renderBodyOnly();
+    });
+    searchRow.append(sortSelect);
+  }
   rail.append(searchRow);
 
   // Body
   const body = document.createElement('div');
+  body.id = 'rail-body';
   body.className = 'rail-body';
 
   if (state.mode === 'loading') {
