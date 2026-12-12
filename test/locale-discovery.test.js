@@ -7,6 +7,7 @@ import {
   splitLocalePath,
   buildLocalePath,
   buildCoverageMatrix,
+  scoreLocaleMatch,
 } from '../tools/locale-browser/locale-discovery.js';
 
 describe('isLocaleSegment', () => {
@@ -112,5 +113,21 @@ describe('buildCoverageMatrix', () => {
     assert.equal(matrix.about['de-de'].fullPath, 'de-de/about');
     assert.equal(statsByLocale['en-us'].percent, 100);
     assert.equal(statsByLocale['de-de'].percent, 50);
+  });
+});
+
+describe('scoreLocaleMatch', () => {
+  it('matches "es" to Spanish locales without false positives in United States or Chinese', () => {
+    assert.ok(scoreLocaleMatch({ id: 'es-es', label: 'Spanish (Spain)' }, 'es') > 0);
+    assert.ok(scoreLocaleMatch({ id: 'es-mx', label: 'Spanish (Mexico)' }, 'es') > 0);
+    assert.equal(scoreLocaleMatch({ id: 'en-us', label: 'English (United States)' }, 'es'), 0);
+    assert.equal(scoreLocaleMatch({ id: 'zh-cn', label: 'Chinese (China)' }, 'es'), 0);
+    assert.equal(scoreLocaleMatch({ id: 'ja-jp', label: 'Japanese (Japan)' }, 'es'), 0);
+    assert.equal(scoreLocaleMatch({ id: 'pt-br', label: 'Portuguese (Brazil)' }, 'es'), 0);
+  });
+
+  it('matches country/language word prefixes like "japan" and "switz"', () => {
+    assert.ok(scoreLocaleMatch({ id: 'ja-jp', label: 'Japanese (Japan)' }, 'japan') > 0);
+    assert.ok(scoreLocaleMatch({ id: 'de-ch', label: 'German (Switzerland)' }, 'switz') > 0);
   });
 });

@@ -4,6 +4,7 @@ import {
   splitLocalePath,
   buildCoverageMatrix,
   normalizePath,
+  scoreLocaleMatch,
 } from './locale-discovery.js';
 import { DAClient } from './da-client.js';
 import { translateDAHtml, translateText, toTranslateLang } from './translator.js';
@@ -485,10 +486,16 @@ function buildLocalesList() {
   }
 
   const q = state.searchQuery.trim().toLowerCase();
-  const filtered = state.locales.filter(
-    (loc) => !q || loc.id.toLowerCase().includes(q) || loc.label.toLowerCase().includes(q),
-  );
-  const visibleLocales = sortLocalesInMemory(filtered, row);
+  const filtered = q
+    ? state.locales
+      .map((loc) => ({ loc, score: scoreLocaleMatch(loc, q) }))
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => (b.score - a.score) || a.loc.id.localeCompare(b.loc.id))
+      .map((entry) => entry.loc)
+    : state.locales;
+  const visibleLocales = q && state.sortBy === 'default'
+    ? filtered
+    : sortLocalesInMemory(filtered, row);
 
   const presentCount = state.locales.filter((l) => row[l.id]?.exists).length;
   const heading = document.createElement('div');

@@ -215,6 +215,35 @@ export function buildLocalePath(localePrefix, relativePath) {
 }
 
 /**
+ * Matches a locale against a user search query using code-prefix and word-prefix matching
+ * (so "es" matches "es-es" and "es-mx", NOT "United Stat[es]" or "Chin[es]e").
+ * Returns a relevance score (0 = no match, higher = better match).
+ * @param {{ id: string, label: string }} loc
+ * @param {string} rawQuery
+ * @returns {number}
+ */
+export function scoreLocaleMatch(loc, rawQuery) {
+  const q = (rawQuery || '').trim().toLowerCase();
+  if (!q) return 1;
+
+  const id = loc.id.toLowerCase();
+  if (id === q) return 100;
+  if (id.startsWith(`${q}-`) || id.startsWith(`${q}/`) || id.startsWith(q)) return 90;
+
+  const idParts = id.split(/[-/]/);
+  if (idParts.some((part) => part === q)) return 80;
+  if (idParts.some((part) => part.startsWith(q))) return 70;
+
+  const label = (loc.label || '').toLowerCase();
+  if (label.startsWith(q)) return 60;
+
+  const words = label.split(/[\s(),/-]+/).filter(Boolean);
+  if (words.some((w) => w.startsWith(q))) return 50;
+
+  return 0;
+}
+
+/**
  * Builds a coverage matrix across all locales and canonical pages.
  * @param {Array<{ id: string, prefix: string, label: string }>} locales
  * @param {Record<string, Array<{ path: string, lastModified?: number }>>} pagesByLocale
