@@ -568,7 +568,7 @@ function buildLocalesList() {
 
       const translateBtn = document.createElement('button');
       translateBtn.type = 'button';
-      translateBtn.className = 'btn btn-primary';
+      translateBtn.className = 'btn';
       translateBtn.disabled = isCopying || isTranslating;
       translateBtn.textContent = isTranslating ? 'Translating…' : 'Copy & Translate';
       translateBtn.title = `Copy current page to /${cell.fullPath} and translate into ${loc.label}`;
