@@ -501,15 +501,6 @@ function buildLocalesList() {
     actionsRow.className = 'locale-row-actions';
 
     if (cell.exists) {
-      if (!isCurrent) {
-        const openBtn = document.createElement('button');
-        openBtn.type = 'button';
-        openBtn.className = 'btn btn-primary';
-        openBtn.textContent = 'Open';
-        openBtn.addEventListener('click', () => openInEWCanvas(cell.fullPath));
-        actionsRow.append(openBtn);
-      }
-
       const prevBtn = document.createElement('button');
       prevBtn.type = 'button';
       prevBtn.className = 'btn';
