@@ -70,6 +70,30 @@ async function resolveSDK(timeoutMs = 1500) {
 const CACHE_PREFIX = 'ew-locale-browser:v1:';
 const LAST_SITE_KEY = `${CACHE_PREFIX}last-site`;
 const PENDING_PATH_KEY = `${CACHE_PREFIX}pending-path`;
+const UI_STATE_KEY = `${CACHE_PREFIX}ui-state`;
+
+function saveUiState() {
+  try {
+    sessionStorage.setItem(UI_STATE_KEY, JSON.stringify({
+      searchQuery: state.searchQuery,
+      sortBy: state.sortBy,
+    }));
+  } catch {
+    // ignore
+  }
+}
+
+function restoreUiState() {
+  try {
+    const raw = sessionStorage.getItem(UI_STATE_KEY);
+    if (!raw) return;
+    const saved = JSON.parse(raw);
+    if (typeof saved.searchQuery === 'string') state.searchQuery = saved.searchQuery;
+    if (typeof saved.sortBy === 'string') state.sortBy = saved.sortBy;
+  } catch {
+    // ignore
+  }
+}
 
 function cacheKey(org, repo) {
   return `${CACHE_PREFIX}${org}/${repo}`;
@@ -819,6 +843,7 @@ function buildRailPanel() {
   input.value = state.searchQuery;
   input.addEventListener('input', (e) => {
     state.searchQuery = e.target.value;
+    saveUiState();
     renderBodyOnly();
   });
   searchRow.append(input);
@@ -836,6 +861,7 @@ function buildRailPanel() {
     sortSelect.value = state.sortBy;
     sortSelect.addEventListener('change', (e) => {
       state.sortBy = e.target.value;
+      saveUiState();
       renderBodyOnly();
     });
     searchRow.append(sortSelect);
@@ -964,8 +990,9 @@ function hydrateFromCacheSync() {
 }
 
 async function init() {
-  // Hydrate synchronously from sessionStorage before awaiting DA_SDK so the
-  // locale list paints on frame 0 with zero loading flash when EW remounts the rail.
+  // Restore persisted search filter & sort choice, and hydrate synchronously
+  // from sessionStorage before awaiting DA_SDK so the locale list paints on frame 0.
+  restoreUiState();
   const hydrated = hydrateFromCacheSync();
   render();
 
