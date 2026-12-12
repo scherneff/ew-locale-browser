@@ -10,12 +10,14 @@ const LANGUAGE_CODES = new Set([
 ]);
 
 const REGION_CODES = new Set([
-  'ae', 'ar', 'at', 'au', 'be', 'bg', 'br', 'ca', 'ch', 'cl', 'cn',
-  'co', 'cz', 'de', 'dk', 'ee', 'eg', 'es', 'fi', 'fr', 'gb', 'gr',
-  'hk', 'hr', 'hu', 'id', 'ie', 'il', 'in', 'it', 'jp', 'kr', 'lt',
-  'lu', 'lv', 'mx', 'my', 'nl', 'no', 'nz', 'pe', 'ph', 'pl', 'pt',
-  'ro', 'rs', 'ru', 'sa', 'se', 'sg', 'si', 'sk', 'th', 'tr', 'tw',
-  'ua', 'uk', 'us', 'vn', 'za', 'latam', 'emea', 'apac', 'global',
+  'ae', 'ar', 'at', 'au', 'bd', 'be', 'bg', 'bh', 'br', 'ca', 'ch',
+  'cl', 'cn', 'co', 'cr', 'cy', 'cz', 'de', 'dk', 'ec', 'ee', 'eg',
+  'es', 'fi', 'fr', 'gb', 'gr', 'hk', 'hr', 'hu', 'id', 'ie', 'il',
+  'in', 'is', 'it', 'jo', 'jp', 'ke', 'kr', 'kw', 'lb', 'lt', 'lu',
+  'lv', 'ma', 'mt', 'mx', 'my', 'ng', 'nl', 'no', 'nz', 'om', 'pa',
+  'pe', 'ph', 'pk', 'pl', 'pt', 'qa', 'ro', 'rs', 'ru', 'sa', 'se',
+  'sg', 'si', 'sk', 'th', 'tr', 'tw', 'ua', 'uk', 'us', 'uy', 'vn',
+  'za', 'latam', 'emea', 'apac', 'global',
 ]);
 
 const DISPLAY_NAMES = typeof Intl !== 'undefined' && Intl.DisplayNames
