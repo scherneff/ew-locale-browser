@@ -1,10 +1,16 @@
 # Experience Workspace — Right-Rail Language / Locale Browser
 
-A native [Experience Workspace (DA) App SDK](https://docs.da.live/developers/guides/developing-apps-and-plugins) **right-rail extension** (`da-tool-panel`) for multi-locale AEM Edge Delivery Services sites.
+A native [Experience Workspace (DA) App SDK](https://docs.da.live/developers/guides/developing-apps-and-plugins) **right-rail extension** (`da-tool-panel`) for multi-locale AEM Edge Delivery Services sites, styled with the Experience Workspace **Spectrum 2 (`nx2`)** design system.
+
+## Visual Preview
+
+| Before | After (Spectrum 2 / `nx2`) | All Pages |
+| :---: | :---: | :---: |
+| ![Locale Browser before Spectrum 2](docs/screenshots/before-locales.png) | ![Locale Browser after Spectrum 2](docs/screenshots/after-locales.png) | ![All Pages tab in Spectrum 2](docs/screenshots/after-pages.png) |
 
 ## Features
 
-- **Right-Rail Native UX** — Compact vertical panel built for the Experience Workspace right rail (`aside.panel` / `da-tool-panel`).
+- **Right-Rail Native UX (Spectrum 2 / `nx2`)** — Built on Experience Workspace's `nx2` style guide (`styles.css`, `buttons.css`, `form.css`, `spinner.css`), `--s2-*` light/dark tokens, shared `nx-search` and `nx-picker` components, S2 workflow icons, underline tabs, and S2 status lights.
 - **Auto-Discovery of Locales** — Automatically detects flat BCP-47 locale folders (`/en-us`, `/de-de`, `/fr-fr`, `/ja-jp`, `/ar-ae`, `/zh-tw`, etc.) and nested region/language trees (`/ch/de`, `/us/en`).
 - **Click-to-Switch Content Area** — Click any locale row to load that locale's page directly in the Experience Workspace content area via `actions.setHash('/{org}/{repo}/{path}')`.
 - **Instant In-Memory Search, Sort & Caching** — Caches the site's locale matrix in `sessionStorage` and hydrates on frame 0 with zero loading flash; supports code-prefix and word-prefix search (e.g., `es`, `de`, `japan`, `switz`) plus sorting by **Default**, **Code A–Z**, **Language A–Z**, or **Status**. Use **`↻ Reload`** to force a fresh fetch from DA.
