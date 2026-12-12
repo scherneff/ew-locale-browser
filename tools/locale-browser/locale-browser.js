@@ -556,24 +556,31 @@ function buildLocalesList() {
     } else {
       const isCopying = state.busyKey === `copy:${cell.fullPath}`;
       const isTranslating = state.busyKey === `translate:${cell.fullPath}`;
+      const sourceLocaleId = row[state.activeLocale]?.exists
+        ? state.activeLocale
+        : state.locales.find((l) => row[l.id]?.exists)?.id;
+      const sameLanguage = Boolean(sourceLocaleId)
+        && toTranslateLang(sourceLocaleId).toLowerCase() === toTranslateLang(loc.id).toLowerCase();
 
       const copyBtn = document.createElement('button');
       copyBtn.type = 'button';
       copyBtn.className = 'btn';
       copyBtn.disabled = isCopying || isTranslating;
       copyBtn.textContent = isCopying ? 'Copying…' : 'Copy';
-      copyBtn.title = `Copy current page from ${state.activeLocale || 'base'} to /${cell.fullPath}`;
+      copyBtn.title = `Copy current page from ${sourceLocaleId || 'base'} to /${cell.fullPath}`;
       copyBtn.addEventListener('click', () => handleCopyPage(loc, relPath, { translate: false }));
       actionsRow.append(copyBtn);
 
-      const translateBtn = document.createElement('button');
-      translateBtn.type = 'button';
-      translateBtn.className = 'btn';
-      translateBtn.disabled = isCopying || isTranslating;
-      translateBtn.textContent = isTranslating ? 'Translating…' : 'Copy & Translate';
-      translateBtn.title = `Copy current page to /${cell.fullPath} and translate into ${loc.label}`;
-      translateBtn.addEventListener('click', () => handleCopyPage(loc, relPath, { translate: true }));
-      actionsRow.append(translateBtn);
+      if (!sameLanguage) {
+        const translateBtn = document.createElement('button');
+        translateBtn.type = 'button';
+        translateBtn.className = 'btn';
+        translateBtn.disabled = isCopying || isTranslating;
+        translateBtn.textContent = isTranslating ? 'Translating…' : 'Copy & Translate';
+        translateBtn.title = `Copy current page to /${cell.fullPath} and translate into ${loc.label}`;
+        translateBtn.addEventListener('click', () => handleCopyPage(loc, relPath, { translate: true }));
+        actionsRow.append(translateBtn);
+      }
     }
 
     card.append(actionsRow);
