@@ -306,11 +306,16 @@ async function loadSiteData(initialRawPath = '', { force = false } = {}) {
   }
 }
 
-async function handleCopyPage(targetLocale, relPath, { translate = false } = {}) {
+async function handleCopyPage(
+  targetLocale,
+  relPath,
+  { translate = false, sourceLocaleId: explicitSource = '', isUpdate = false } = {},
+) {
   const targetLocaleId = targetLocale.id;
-  const sourceLocaleId = state.matrix[relPath]?.[state.activeLocale]?.exists
-    ? state.activeLocale
-    : state.locales.find((l) => state.matrix[relPath]?.[l.id]?.exists)?.id;
+  const sourceLocaleId = explicitSource
+    || (state.matrix[relPath]?.[state.activeLocale]?.exists
+      ? state.activeLocale
+      : state.locales.find((l) => state.matrix[relPath]?.[l.id]?.exists)?.id);
 
   const sourceCell = sourceLocaleId ? state.matrix[relPath]?.[sourceLocaleId] : null;
   const targetCell = state.matrix[relPath]?.[targetLocaleId];
@@ -320,17 +325,21 @@ async function handleCopyPage(targetLocale, relPath, { translate = false } = {})
     return;
   }
 
-  state.busyKey = `${translate ? 'translate' : 'copy'}:${targetCell.fullPath}`;
+  const verb = isUpdate ? 'Update' : 'Copy';
+  const busyPrefix = isUpdate
+    ? (translate ? 'update-translate' : 'update')
+    : (translate ? 'translate' : 'copy');
+  state.busyKey = `${busyPrefix}:${targetCell.fullPath}`;
   renderBodyOnly();
 
   try {
     if (state.mode === 'demo') {
+      const srcPreview = DEMO_PAGE_PREVIEW[sourceCell.fullPath] || {
+        heading: `/${sourceCell.fullPath}`,
+        lead: `Localized document content for ${sourceLocaleId}.`,
+        cta: 'Learn more',
+      };
       if (translate) {
-        const srcPreview = DEMO_PAGE_PREVIEW[sourceCell.fullPath] || {
-          heading: `/${sourceCell.fullPath}`,
-          lead: `Localized document content for ${sourceLocaleId}.`,
-          cta: 'Learn more',
-        };
         const srcLang = toTranslateLang(sourceLocaleId);
         const tgtLang = toTranslateLang(targetLocaleId);
         const [heading, lead, cta] = await Promise.all([
@@ -339,6 +348,8 @@ async function handleCopyPage(targetLocale, relPath, { translate = false } = {})
           translateText(srcPreview.cta, srcLang, tgtLang),
         ]);
         DEMO_PAGE_PREVIEW[targetCell.fullPath] = { heading, lead, cta };
+      } else {
+        DEMO_PAGE_PREVIEW[targetCell.fullPath] = { ...srcPreview };
       }
     } else if (translate) {
       const sourceHtml = await state.client.getSource(sourceCell.fullPath);
@@ -348,27 +359,30 @@ async function handleCopyPage(targetLocale, relPath, { translate = false } = {})
       await state.client.copyPage(sourceCell.fullPath, targetCell.fullPath);
     }
 
+    const wasMissing = !targetCell.exists;
     targetCell.exists = true;
     targetCell.lastModified = Date.now();
-    const stat = state.statsByLocale[targetLocaleId];
-    if (stat) {
-      stat.present += 1;
-      stat.missing = Math.max(0, stat.missing - 1);
-      stat.percent = stat.total > 0 ? Math.round((stat.present / stat.total) * 100) : 100;
+    if (wasMissing) {
+      const stat = state.statsByLocale[targetLocaleId];
+      if (stat) {
+        stat.present += 1;
+        stat.missing = Math.max(0, stat.missing - 1);
+        stat.percent = stat.total > 0 ? Math.round((stat.present / stat.total) * 100) : 100;
+      }
     }
     state.statusCache[targetCell.fullPath] = { preview: { status: 404 }, live: { status: 404 } };
     writeCache();
 
-    // Open the newly created (and translated) locale page directly in the EW content area
+    // Open the newly created/updated locale page directly in the EW content area
     openInEWCanvas(targetCell.fullPath);
 
     showToast(
       translate
-        ? `Copied & translated to ${targetLocale.label} (/${targetCell.fullPath})`
-        : `Copied /${sourceCell.fullPath} → /${targetCell.fullPath}`,
+        ? `${verb}d & translated to ${targetLocale.label} (/${targetCell.fullPath})`
+        : `${verb}d /${targetCell.fullPath} from ${sourceLocaleId}`,
     );
   } catch (err) {
-    showToast(`${translate ? 'Copy & Translate' : 'Copy'} failed: ${err.message}`);
+    showToast(`${verb}${translate ? ' & Translate' : ''} failed: ${err.message}`);
   } finally {
     state.busyKey = null;
     renderBodyOnly();
@@ -546,6 +560,41 @@ function buildLocalesList() {
     actionsRow.className = 'locale-row-actions';
 
     if (cell.exists) {
+      if (isOutdated) {
+        const isUpdating = state.busyKey === `update:${cell.fullPath}`;
+        const isUpdateTranslating = state.busyKey === `update-translate:${cell.fullPath}`;
+        const sameAsBaseLang = Boolean(baseLocaleId)
+          && toTranslateLang(baseLocaleId).toLowerCase() === toTranslateLang(loc.id).toLowerCase();
+
+        const updateBtn = document.createElement('button');
+        updateBtn.type = 'button';
+        updateBtn.className = 'btn';
+        updateBtn.disabled = isUpdating || isUpdateTranslating;
+        updateBtn.textContent = isUpdating ? 'Updating…' : 'Update';
+        updateBtn.title = `Copy latest content from ${baseLocaleId} to /${cell.fullPath}`;
+        updateBtn.addEventListener('click', () => handleCopyPage(loc, relPath, {
+          translate: false,
+          sourceLocaleId: baseLocaleId,
+          isUpdate: true,
+        }));
+        actionsRow.append(updateBtn);
+
+        if (!sameAsBaseLang) {
+          const updateTranslateBtn = document.createElement('button');
+          updateTranslateBtn.type = 'button';
+          updateTranslateBtn.className = 'btn';
+          updateTranslateBtn.disabled = isUpdating || isUpdateTranslating;
+          updateTranslateBtn.textContent = isUpdateTranslating ? 'Updating…' : 'Update & Translate';
+          updateTranslateBtn.title = `Copy latest content from ${baseLocaleId} and translate into ${loc.label}`;
+          updateTranslateBtn.addEventListener('click', () => handleCopyPage(loc, relPath, {
+            translate: true,
+            sourceLocaleId: baseLocaleId,
+            isUpdate: true,
+          }));
+          actionsRow.append(updateTranslateBtn);
+        }
+      }
+
       const prevBtn = document.createElement('button');
       prevBtn.type = 'button';
       prevBtn.className = 'btn';
