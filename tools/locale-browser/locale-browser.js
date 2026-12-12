@@ -65,6 +65,8 @@ async function resolveSDK(timeoutMs = 1500) {
 }
 
 const CACHE_PREFIX = 'ew-locale-browser:v1:';
+const LAST_SITE_KEY = `${CACHE_PREFIX}last-site`;
+const PENDING_PATH_KEY = `${CACHE_PREFIX}pending-path`;
 
 function cacheKey(org, repo) {
   return `${CACHE_PREFIX}${org}/${repo}`;
@@ -79,9 +81,23 @@ function readCache(org, repo) {
   }
 }
 
+function readLastSite() {
+  try {
+    const raw = sessionStorage.getItem(LAST_SITE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
 function writeCache() {
   if (state.mode !== 'ew' || !state.org || !state.repo) return;
   try {
+    sessionStorage.setItem(LAST_SITE_KEY, JSON.stringify({
+      org: state.org,
+      repo: state.repo,
+      ref: state.ref,
+    }));
     sessionStorage.setItem(cacheKey(state.org, state.repo), JSON.stringify({
       savedAt: Date.now(),
       locales: state.locales,
@@ -92,6 +108,22 @@ function writeCache() {
     }));
   } catch {
     // ignore storage quota errors
+  }
+}
+
+function setPendingPath(fullPath) {
+  try {
+    sessionStorage.setItem(PENDING_PATH_KEY, fullPath);
+  } catch {
+    // ignore
+  }
+}
+
+function readPendingPath() {
+  try {
+    return sessionStorage.getItem(PENDING_PATH_KEY) || '';
+  } catch {
+    return '';
   }
 }
 
@@ -128,6 +160,7 @@ function openInEWCanvas(fullPath) {
   const targetHash = `/${state.org}/${state.repo}/${clean}`;
 
   if (state.mode === 'ew' && state.actions?.setHash) {
+    setPendingPath(clean);
     state.actions.setHash(targetHash);
     showToast(`Opened /${clean} in Experience Workspace`);
   } else {
@@ -142,11 +175,14 @@ async function fetchStatusForCanonicalPath(relPath) {
   const row = state.matrix[relPath];
   if (!row) return;
 
-  await Promise.all(
-    state.locales.map(async (loc) => {
-      const cell = row[loc.id];
-      if (!cell?.exists || state.statusCache[cell.fullPath]) return;
+  const uncached = state.locales
+    .map((loc) => row[loc.id])
+    .filter((cell) => cell?.exists && !state.statusCache[cell.fullPath]);
 
+  if (uncached.length === 0) return;
+
+  await Promise.all(
+    uncached.map(async (cell) => {
       if (state.mode === 'demo') {
         state.statusCache[cell.fullPath] = DEMO_STATUS[cell.fullPath] || {
           preview: { status: 200 },
@@ -690,13 +726,58 @@ function render() {
   }
 }
 
+function hydrateFromCacheSync() {
+  if (window.self === window.top) return false;
+  const lastSite = readLastSite();
+  if (!lastSite?.org || !lastSite?.repo) return false;
+  const cached = readCache(lastSite.org, lastSite.repo);
+  if (!cached?.locales?.length) return false;
+
+  state.mode = 'ew';
+  state.org = lastSite.org;
+  state.repo = lastSite.repo;
+  state.ref = lastSite.ref || 'main';
+  state.locales = cached.locales;
+  state.canonicalPaths = cached.canonicalPaths || [];
+  state.matrix = cached.matrix || {};
+  state.statsByLocale = cached.statsByLocale || {};
+  state.statusCache = cached.statusCache || {};
+
+  const pendingPath = readPendingPath();
+  if (pendingPath) {
+    const { locale, relativePath } = splitLocalePath(pendingPath, state.locales);
+    if (locale) state.activeLocale = locale;
+    if (state.matrix[relativePath]) {
+      state.activeCanonicalPath = relativePath;
+      state.activeFullPath = state.matrix[relativePath][state.activeLocale]?.fullPath || pendingPath;
+    }
+  }
+  if (!state.activeLocale && state.locales.length > 0) {
+    state.activeLocale = state.locales[0].id;
+  }
+  if (!state.activeCanonicalPath && state.canonicalPaths.length > 0) {
+    [state.activeCanonicalPath] = state.canonicalPaths;
+  }
+  if (state.activeCanonicalPath && state.activeLocale && !state.activeFullPath) {
+    const cell = state.matrix[state.activeCanonicalPath]?.[state.activeLocale];
+    state.activeFullPath = cell?.fullPath || `${state.activeLocale}/${state.activeCanonicalPath}`;
+  }
+
+  return true;
+}
+
 async function init() {
+  // Hydrate synchronously from sessionStorage before awaiting DA_SDK so the
+  // locale list paints on frame 0 with zero loading flash when EW remounts the rail.
+  const hydrated = hydrateFromCacheSync();
   render();
+
   const sdk = await resolveSDK();
   const org = sdk?.context?.org ?? sdk?.project?.org;
   const repo = sdk?.context?.repo ?? sdk?.project?.repo;
 
   if (sdk && org && repo) {
+    const sameSite = hydrated && state.org === org && state.repo === repo;
     state.mode = 'ew';
     state.org = org;
     state.repo = repo;
@@ -710,14 +791,31 @@ async function init() {
       token: state.token,
     });
 
-    const initialPath = sdk.context?.path
-      ?? sdk.project?.path
-      ?? sdk.project?.pathname
-      ?? sdk.path
-      ?? '';
+    const initialPath = normalizePath(
+      sdk.context?.path
+        ?? sdk.project?.path
+        ?? sdk.project?.pathname
+        ?? sdk.path
+        ?? '',
+    );
+
+    if (sameSite) {
+      // Already painted from cache — only update highlight if EW navigated elsewhere.
+      if (initialPath && initialPath !== state.activeFullPath) {
+        const { locale, relativePath } = splitLocalePath(initialPath, state.locales);
+        if (locale) state.activeLocale = locale;
+        if (state.matrix[relativePath]) {
+          state.activeCanonicalPath = relativePath;
+          state.activeFullPath = state.matrix[relativePath][state.activeLocale]?.fullPath
+            || initialPath;
+          render();
+        }
+      }
+      return;
+    }
 
     await loadSiteData(initialPath);
-  } else {
+  } else if (!hydrated) {
     state.mode = 'demo';
     state.org = DEMO_ORG;
     state.repo = DEMO_REPO;
