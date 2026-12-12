@@ -17,6 +17,9 @@ import {
   DEMO_PAGE_PREVIEW,
 } from './demo-data.js';
 
+const CODE_BASE = new URL('.', import.meta.url).href.replace(/\/$/, '');
+const ICON_NAME = /^[a-z0-9-]+$/;
+
 const state = {
   mode: 'loading', // 'ew' | 'demo'
   org: '',
@@ -42,6 +45,39 @@ const state = {
 };
 
 let toastTimer;
+let renderRetry;
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+function iconHref(name) {
+  if (!ICON_NAME.test(name)) throw new Error(`Unknown icon ${name}`);
+  const size = name === 'chevronleft' ? '10' : '20';
+  return `${CODE_BASE}/img/icons/s2-icon-${name}-${size}-n.svg#icon`;
+}
+
+function iconHtml(name) {
+  return `<span class="lb-icon" aria-hidden="true"><svg viewBox="0 0 20 20"><use href="${iconHref(name)}"></use></svg></span>`;
+}
+
+function iconEl(name) {
+  const span = document.createElement('span');
+  span.className = 'lb-icon';
+  span.setAttribute('aria-hidden', 'true');
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 20 20');
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute('href', iconHref(name));
+  svg.append(use);
+  span.append(svg);
+  return span;
+}
 
 function showToast(message) {
   const el = document.getElementById('toast');
@@ -50,6 +86,19 @@ function showToast(message) {
   el.classList.add('visible');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.remove('visible'), 3000);
+}
+
+async function loadNx2Components() {
+  try {
+    const { setConfig } = await import('https://da.live/nx2/scripts/nx.js');
+    await setConfig({ codeBase: CODE_BASE });
+    await Promise.all([
+      import('https://da.live/nx2/blocks/shared/search/search.js'),
+      import('https://da.live/nx2/blocks/shared/picker/picker.js'),
+    ]);
+  } catch {
+    // Graceful fallback to styled .nx-input / <select> when offline or blocked
+  }
 }
 
 async function resolveSDK(timeoutMs = 1500) {
@@ -176,11 +225,16 @@ function clearCache(org, repo) {
 }
 
 function getStatusBadge(cell, statusEntry) {
-  if (!cell?.exists) return { cls: 'badge-missing', label: "Content doesn't exist" };
-  if (!statusEntry) return { cls: 'badge-draft', label: 'In DA' };
-  if (statusEntry.live?.status === 200) return { cls: 'badge-live', label: 'Live' };
-  if (statusEntry.preview?.status === 200) return { cls: 'badge-preview', label: 'Preview' };
-  return { cls: 'badge-draft', label: 'Draft' };
+  if (!cell?.exists) return { variant: 'missing', label: "Content doesn't exist" };
+  if (!statusEntry) return { variant: 'da', label: 'In DA' };
+  if (statusEntry.live?.status === 200) return { variant: 'live', label: 'Live' };
+  if (statusEntry.preview?.status === 200) return { variant: 'preview', label: 'Preview' };
+  return { variant: 'draft', label: 'Draft' };
+}
+
+function statusLightHtml(variant, label, fullPath = '') {
+  const attr = fullPath ? ` data-status-path="${escapeHtml(fullPath)}"` : '';
+  return `<span class="lb-status lb-status--${variant}"${attr}><i aria-hidden="true"></i><span>${escapeHtml(label)}</span></span>`;
 }
 
 /**
@@ -260,14 +314,14 @@ async function openStackedInEWCanvas() {
         // Remove per-page .metadata blocks so they don't collide in the stacked preview
         main?.querySelectorAll('.metadata').forEach((m) => m.closest('main > div')?.remove());
         const innerSections = main ? main.innerHTML : '';
-        return `<div><p><strong>${loc.id}</strong> — ${loc.label} (<code>/${cell.fullPath}</code>)</p></div>${innerSections}`;
+        return `<div><p><strong>${escapeHtml(loc.id)}</strong> — ${escapeHtml(loc.label)} (<code>/${escapeHtml(cell.fullPath)}</code>)</p></div>${innerSections}`;
       }),
     );
 
     const combinedHtml = [
       '<body><header></header><main>',
       ...sections,
-      `<div><div class="metadata"><div><div>title</div><div>Stacked Locales (${toStack.length}) — /${relPath}</div></div></div></div>`,
+      `<div><div class="metadata"><div><div>title</div><div>Stacked Locales (${toStack.length}) — /${escapeHtml(relPath)}</div></div></div></div>`,
       '</main><footer></footer></body>',
     ].join('');
 
@@ -315,12 +369,14 @@ async function fetchStatusForCanonicalPath(relPath) {
         }
       }
 
-      // Update just this locale's badge in place (no full DOM wipe or focus loss)
-      const badgeEl = document.querySelector(`[data-status-path="${CSS.escape(cell.fullPath)}"]`);
-      if (badgeEl && cell.fullPath !== state.activeFullPath) {
+      // Update just this locale's status light in place (no full DOM wipe or focus loss)
+      const statusEl = document.querySelector(`[data-status-path="${CSS.escape(cell.fullPath)}"]`);
+      if (statusEl && cell.fullPath !== state.activeFullPath) {
         const b = getStatusBadge(cell, state.statusCache[cell.fullPath]);
-        badgeEl.className = `badge ${b.cls}`;
-        badgeEl.textContent = b.label;
+        statusEl.className = `lb-status lb-status--${b.variant}`;
+        const labelNode = statusEl.querySelector('span');
+        if (labelNode) labelNode.textContent = b.label;
+        else statusEl.textContent = b.label;
       }
     }
   }
@@ -440,6 +496,7 @@ async function handleCopyPage(
     ? (translate ? 'update-translate' : 'update')
     : (translate ? 'translate' : 'copy');
   state.busyKey = `${busyPrefix}:${targetCell.fullPath}`;
+  syncProgressBar();
   renderBodyOnly();
 
   try {
@@ -496,6 +553,7 @@ async function handleCopyPage(
     showToast(`${verb}${translate ? ' & Translate' : ''} failed: ${err.message}`);
   } finally {
     state.busyKey = null;
+    syncProgressBar();
     renderBodyOnly();
   }
 }
@@ -648,7 +706,7 @@ function buildStackedView() {
 
   const visibleLocales = getFilteredLocales(row);
   if (visibleLocales.length === 0) {
-    wrap.innerHTML = `<div class="empty-state"><h3>No matching locales</h3><p>No locales match "${state.searchQuery}".</p></div>`;
+    wrap.innerHTML = `<div class="empty-state"><h3>No matching locales</h3><p>No locales match "${escapeHtml(state.searchQuery)}".</p></div>`;
     return wrap;
   }
 
@@ -678,10 +736,10 @@ function buildStackedView() {
     const meta = document.createElement('div');
     meta.className = 'stacked-card-meta';
     meta.innerHTML = `
-      <span class="locale-code">${loc.id}</span>
-      <span class="locale-name">${loc.label}</span>
-      <span class="badge ${isCurrent ? 'badge-current' : badge.cls}">${isCurrent ? 'Viewing' : badge.label}</span>
-      ${isOutdated ? `<span class="locale-outdated" style="margin:0">⚠ Outdated vs ${baseLocaleId}</span>` : ''}
+      <span class="locale-code">${escapeHtml(loc.id)}</span>
+      <span class="locale-name">${escapeHtml(loc.label)}</span>
+      ${isCurrent ? statusLightHtml('current', 'Viewing') : statusLightHtml(badge.variant, badge.label)}
+      ${isOutdated ? `<span class="locale-outdated">${iconHtml('alertdiamond')}<span>Outdated vs ${escapeHtml(baseLocaleId)}</span></span>` : ''}
     `;
 
     const actions = document.createElement('div');
@@ -690,8 +748,8 @@ function buildStackedView() {
     if (cell.exists) {
       const openBtn = document.createElement('button');
       openBtn.type = 'button';
-      openBtn.className = 'btn';
-      openBtn.textContent = 'Edit in EW';
+      openBtn.className = 'nx-action-btn nx-btn-sm';
+      openBtn.append(iconEl('openin'), document.createTextNode('Edit in EW'));
       openBtn.addEventListener('click', () => openInEWCanvas(cell.fullPath));
       actions.append(openBtn);
 
@@ -700,7 +758,7 @@ function buildStackedView() {
           && toTranslateLang(baseLocaleId).toLowerCase() === toTranslateLang(loc.id).toLowerCase();
         const updBtn = document.createElement('button');
         updBtn.type = 'button';
-        updBtn.className = 'btn';
+        updBtn.className = sameAsBaseLang ? 'nx-action-btn nx-btn-sm' : 'nx-btn-accent nx-btn-sm';
         updBtn.textContent = sameAsBaseLang ? 'Update' : 'Update & Translate';
         updBtn.addEventListener('click', () => handleCopyPage(loc, relPath, {
           translate: !sameAsBaseLang,
@@ -715,7 +773,7 @@ function buildStackedView() {
         && toTranslateLang(sourceLocaleId).toLowerCase() === toTranslateLang(loc.id).toLowerCase();
       const copyBtn = document.createElement('button');
       copyBtn.type = 'button';
-      copyBtn.className = 'btn';
+      copyBtn.className = 'nx-action-btn nx-btn-sm';
       copyBtn.textContent = 'Copy';
       copyBtn.addEventListener('click', () => handleCopyPage(loc, relPath, { translate: false }));
       actions.append(copyBtn);
@@ -723,7 +781,7 @@ function buildStackedView() {
       if (!sameLang) {
         const trBtn = document.createElement('button');
         trBtn.type = 'button';
-        trBtn.className = 'btn';
+        trBtn.className = 'nx-btn-accent nx-btn-sm';
         trBtn.textContent = 'Copy & Translate';
         trBtn.addEventListener('click', () => handleCopyPage(loc, relPath, { translate: true }));
         actions.append(trBtn);
@@ -738,7 +796,7 @@ function buildStackedView() {
     body.setAttribute('data-stacked-body', cell.fullPath);
 
     if (!cell.exists) {
-      body.innerHTML = `<p style="color:var(--text-muted);margin:0">Content does not exist yet at <code>/${cell.fullPath}</code>.</p>`;
+      body.innerHTML = `<p class="lb-fine">Content does not exist yet at <code>/${escapeHtml(cell.fullPath)}</code>.</p>`;
     } else if (state.mode === 'demo') {
       const preview = DEMO_PAGE_PREVIEW[cell.fullPath] || {
         heading: `/${cell.fullPath}`,
@@ -746,14 +804,14 @@ function buildStackedView() {
         cta: 'Learn more',
       };
       body.innerHTML = `
-        <h2>${preview.heading}</h2>
-        <p>${preview.lead}</p>
-        <span class="ew-sim-cta">${preview.cta}</span>
+        <h2>${escapeHtml(preview.heading)}</h2>
+        <p>${escapeHtml(preview.lead)}</p>
+        <span class="ew-sim-cta">${escapeHtml(preview.cta)}</span>
       `;
     } else if (state.htmlCache[cell.fullPath]) {
       body.innerHTML = state.htmlCache[cell.fullPath];
     } else {
-      body.innerHTML = `<p style="color:var(--text-muted);margin:0">Loading content for <code>/${cell.fullPath}</code>…</p>`;
+      body.innerHTML = `<p class="lb-fine">Loading content for <code>/${escapeHtml(cell.fullPath)}</code>…</p>`;
     }
 
     card.append(body);
@@ -783,13 +841,13 @@ function buildLocalesList() {
   const presentCount = state.locales.filter((l) => row[l.id]?.exists).length;
   const heading = document.createElement('div');
   heading.className = 'rail-section-label';
-  heading.innerHTML = `<span>${q ? `Matches (${visibleLocales.length})` : 'Locales for this page'}</span><span>${presentCount}/${state.locales.length}</span>`;
+  heading.innerHTML = `<span>${q ? `Matches (${visibleLocales.length})` : 'Locales for this page'}</span><span class="lb-count">${presentCount}/${state.locales.length}</span>`;
   frag.append(heading);
 
   if (visibleLocales.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty-state';
-    empty.innerHTML = `<h3>No matching locales</h3><p>No locales match "${q}".</p>`;
+    empty.innerHTML = `<h3>No matching locales</h3><p>No locales match "${escapeHtml(q)}".</p>`;
     frag.append(empty);
     return frag;
   }
@@ -827,18 +885,20 @@ function buildLocalesList() {
       ? `Open /${cell.fullPath} in Experience Workspace`
       : `Page does not exist in ${loc.id} yet`;
 
+    const statusNode = isCurrent
+      ? statusLightHtml('current', 'Viewing', cell.fullPath)
+      : statusLightHtml(badge.variant, badge.label, cell.fullPath);
+
     mainBtn.innerHTML = `
       <div class="locale-row-info">
         <div class="locale-row-top">
-          <span class="locale-code">${loc.id}</span>
-          <span class="locale-name">${loc.label}</span>
+          <span class="locale-code">${escapeHtml(loc.id)}</span>
+          <span class="locale-name">${escapeHtml(loc.label)}</span>
         </div>
-        <div class="locale-path">/${cell.fullPath}</div>
-        ${isOutdated ? `<div class="locale-outdated" title="${outdatedTitle}">⚠ Not modified since last ${baseLocaleId} update</div>` : ''}
+        <div class="locale-path">/${escapeHtml(cell.fullPath)}</div>
+        ${isOutdated ? `<div class="locale-outdated" title="${escapeHtml(outdatedTitle)}">${iconHtml('alertdiamond')}<span>Not modified since last ${escapeHtml(baseLocaleId)} update</span></div>` : ''}
       </div>
-      <span class="badge ${isCurrent ? 'badge-current' : badge.cls}" data-status-path="${cell.fullPath}">
-        ${isCurrent ? 'Viewing' : badge.label}
-      </span>
+      ${statusNode}
     `;
 
     if (cell.exists) {
@@ -858,7 +918,7 @@ function buildLocalesList() {
 
         const updateBtn = document.createElement('button');
         updateBtn.type = 'button';
-        updateBtn.className = 'btn';
+        updateBtn.className = 'nx-action-btn nx-btn-sm';
         updateBtn.disabled = isUpdating || isUpdateTranslating;
         updateBtn.textContent = isUpdating ? 'Updating…' : 'Update';
         updateBtn.title = `Copy latest content from ${baseLocaleId} to /${cell.fullPath}`;
@@ -872,7 +932,7 @@ function buildLocalesList() {
         if (!sameAsBaseLang) {
           const updateTranslateBtn = document.createElement('button');
           updateTranslateBtn.type = 'button';
-          updateTranslateBtn.className = 'btn';
+          updateTranslateBtn.className = 'nx-btn-accent nx-btn-sm';
           updateTranslateBtn.disabled = isUpdating || isUpdateTranslating;
           updateTranslateBtn.textContent = isUpdateTranslating ? 'Updating…' : 'Update & Translate';
           updateTranslateBtn.title = `Copy latest content from ${baseLocaleId} and translate into ${loc.label}`;
@@ -887,7 +947,7 @@ function buildLocalesList() {
 
       const prevBtn = document.createElement('button');
       prevBtn.type = 'button';
-      prevBtn.className = 'btn';
+      prevBtn.className = 'nx-action-btn nx-btn-sm';
       prevBtn.disabled = state.busyKey === `preview:${cell.fullPath}`;
       prevBtn.textContent = prevBtn.disabled ? 'Previewing…' : 'Preview';
       prevBtn.addEventListener('click', () => handlePreview(cell.fullPath));
@@ -895,16 +955,16 @@ function buildLocalesList() {
 
       const pubBtn = document.createElement('button');
       pubBtn.type = 'button';
-      pubBtn.className = 'btn';
+      pubBtn.className = 'nx-action-btn nx-btn-sm';
       pubBtn.disabled = state.busyKey === `publish:${cell.fullPath}`;
-      pubBtn.textContent = pubBtn.disabled ? 'Publishing…' : 'Publish';
+      pubBtn.append(iconEl('publish'), document.createTextNode(pubBtn.disabled ? 'Publishing…' : 'Publish'));
       pubBtn.addEventListener('click', () => handlePublish(cell.fullPath));
       actionsRow.append(pubBtn);
 
       if (!isCurrent && (state.mode === 'demo' || state.actions?.openComparison)) {
         const cmpBtn = document.createElement('button');
         cmpBtn.type = 'button';
-        cmpBtn.className = 'btn';
+        cmpBtn.className = 'nx-action-btn nx-btn-sm';
         cmpBtn.textContent = 'Compare';
         cmpBtn.addEventListener('click', () => handleCompare(cell.fullPath));
         actionsRow.append(cmpBtn);
@@ -920,7 +980,7 @@ function buildLocalesList() {
 
       const copyBtn = document.createElement('button');
       copyBtn.type = 'button';
-      copyBtn.className = 'btn';
+      copyBtn.className = 'nx-action-btn nx-btn-sm';
       copyBtn.disabled = isCopying || isTranslating;
       copyBtn.textContent = isCopying ? 'Copying…' : 'Copy';
       copyBtn.title = `Copy current page from ${sourceLocaleId || 'base'} to /${cell.fullPath}`;
@@ -930,7 +990,7 @@ function buildLocalesList() {
       if (!sameLanguage) {
         const translateBtn = document.createElement('button');
         translateBtn.type = 'button';
-        translateBtn.className = 'btn';
+        translateBtn.className = 'nx-btn-accent nx-btn-sm';
         translateBtn.disabled = isCopying || isTranslating;
         translateBtn.textContent = isTranslating ? 'Translating…' : 'Copy & Translate';
         translateBtn.title = `Copy current page to /${cell.fullPath} and translate into ${loc.label}`;
@@ -953,8 +1013,16 @@ function buildPagesList() {
 
   const heading = document.createElement('div');
   heading.className = 'rail-section-label';
-  heading.innerHTML = `<span>Site pages (${state.activeLocale})</span><span>${filtered.length}</span>`;
+  heading.innerHTML = `<span>Site pages (${escapeHtml(state.activeLocale)})</span><span class="lb-count">${filtered.length}</span>`;
   frag.append(heading);
+
+  if (filtered.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.innerHTML = `<h3>No matching pages</h3><p>No pages match "${escapeHtml(q)}".</p>`;
+    frag.append(empty);
+    return frag;
+  }
 
   for (const relPath of filtered) {
     const row = state.matrix[relPath];
@@ -968,8 +1036,8 @@ function buildPagesList() {
     btn.type = 'button';
     btn.className = `tree-item${isActive ? ' active' : ''}`;
     btn.innerHTML = `
-      <span class="tree-path">/${relPath === 'index' ? '' : relPath}</span>
-      <span class="badge ${presentCount === state.locales.length ? 'badge-live' : 'badge-draft'}">
+      <span class="tree-path">/${escapeHtml(relPath === 'index' ? '' : relPath)}</span>
+      <span class="lb-count${presentCount === state.locales.length ? ' is-complete' : ''}">
         ${presentCount}/${state.locales.length}
       </span>
     `;
@@ -986,6 +1054,14 @@ function buildPagesList() {
   }
 
   return frag;
+}
+
+function syncProgressBar() {
+  const bar = document.getElementById('lb-progress');
+  if (!bar) return;
+  const active = state.mode === 'loading' || Boolean(state.busyKey);
+  bar.hidden = !active;
+  if (state.busyKey) bar.setAttribute('aria-label', state.busyKey.split(':')[0]);
 }
 
 function renderBodyOnly() {
@@ -1017,6 +1093,85 @@ function renderBodyOnly() {
   }
 }
 
+function buildSearchControl() {
+  const placeholder = state.activeTab === 'locales'
+    ? 'Search locales (e.g. de, Japan)…'
+    : 'Filter pages…';
+
+  if (customElements.get('nx-search')) {
+    const search = document.createElement('nx-search');
+    search.className = 'rail-search';
+    search.setAttribute('variant', 'field');
+    search.label = state.activeTab === 'locales' ? 'Search locales' : 'Filter pages';
+    search.placeholder = placeholder;
+    search.value = state.searchQuery;
+    search.addEventListener('input', (e) => {
+      state.searchQuery = e.target.value ?? '';
+      saveUiState();
+      renderBodyOnly();
+    });
+    return search;
+  }
+
+  const input = document.createElement('input');
+  input.type = 'search';
+  input.className = 'nx-input rail-search-fallback';
+  input.setAttribute('aria-label', placeholder);
+  input.placeholder = placeholder;
+  input.value = state.searchQuery;
+  input.addEventListener('input', (e) => {
+    state.searchQuery = e.target.value;
+    saveUiState();
+    renderBodyOnly();
+  });
+  return input;
+}
+
+function buildSortControl() {
+  const sortItems = [
+    { value: 'default', label: 'Default' },
+    { value: 'code', label: 'Code A–Z' },
+    { value: 'label', label: 'Language A–Z' },
+    { value: 'status', label: 'Status' },
+  ];
+
+  const wrap = document.createElement('div');
+  wrap.className = 'rail-sort-wrap';
+
+  if (customElements.get('nx-picker')) {
+    const picker = document.createElement('nx-picker');
+    picker.setAttribute('variant', 'field');
+    picker.setAttribute('size', 's');
+    picker.setAttribute('placement', 'below');
+    picker.setAttribute('aria-label', 'Sort locales');
+    picker.items = sortItems;
+    picker.value = state.sortBy;
+    picker.addEventListener('change', (e) => {
+      state.sortBy = e.detail.value;
+      saveUiState();
+      renderBodyOnly();
+    });
+    wrap.append(picker);
+    return wrap;
+  }
+
+  const sortSelect = document.createElement('select');
+  sortSelect.className = 'nx-input rail-select-fallback';
+  sortSelect.title = 'Sort locales';
+  sortSelect.setAttribute('aria-label', 'Sort locales');
+  sortSelect.innerHTML = sortItems
+    .map((item) => `<option value="${item.value}">${item.label}</option>`)
+    .join('');
+  sortSelect.value = state.sortBy;
+  sortSelect.addEventListener('change', (e) => {
+    state.sortBy = e.target.value;
+    saveUiState();
+    renderBodyOnly();
+  });
+  wrap.append(sortSelect);
+  return wrap;
+}
+
 function buildRailPanel() {
   const rail = document.createElement('div');
   rail.className = 'rail-app';
@@ -1027,25 +1182,43 @@ function buildRailPanel() {
 
   const titleRow = document.createElement('div');
   titleRow.className = 'rail-title-row';
-  titleRow.innerHTML = `<h1 class="rail-title">🌐 Locales</h1>`;
+
+  const brand = document.createElement('div');
+  brand.className = 'rail-brand';
+  const tile = document.createElement('span');
+  tile.className = 'rail-brand-tile';
+  tile.append(iconEl('globe'));
+  const titleWrap = document.createElement('div');
+  const h1 = document.createElement('h1');
+  h1.className = 'rail-title';
+  h1.textContent = 'Locales';
+  titleWrap.append(h1);
+  if (state.org && state.repo) {
+    const sub = document.createElement('span');
+    sub.className = 'rail-sub';
+    sub.textContent = `${state.org}/${state.repo}`;
+    titleWrap.append(sub);
+  }
+  brand.append(tile, titleWrap);
+  titleRow.append(brand);
 
   const rightMeta = document.createElement('div');
-  rightMeta.style.display = 'flex';
-  rightMeta.style.gap = '6px';
-  rightMeta.style.alignItems = 'center';
+  rightMeta.className = 'rail-header-actions';
 
   if (state.mode === 'demo') {
-    const demoBadge = document.createElement('span');
-    demoBadge.className = 'badge badge-demo';
-    demoBadge.textContent = 'Demo';
-    rightMeta.append(demoBadge);
+    const demoPill = document.createElement('span');
+    demoPill.className = 'lb-demo-pill';
+    demoPill.textContent = 'Demo';
+    rightMeta.append(demoPill);
   }
 
+  const stackActive = state.activeFullPath === STACK_PAGE_PATH
+    || (state.mode === 'demo' && state.viewMode === 'stacked');
   const stackedBtn = document.createElement('button');
   stackedBtn.type = 'button';
-  stackedBtn.className = `btn${state.activeFullPath === STACK_PAGE_PATH || (state.mode === 'demo' && state.viewMode === 'stacked') ? ' btn-toggle-active' : ''}`;
+  stackedBtn.className = `nx-action-btn nx-btn-sm${stackActive ? ' is-active' : ''}`;
   stackedBtn.disabled = state.busyKey === 'stack';
-  stackedBtn.textContent = state.busyKey === 'stack' ? 'Stacking…' : '▤ Stack in EW';
+  stackedBtn.append(iconEl('layers'), document.createTextNode(state.busyKey === 'stack' ? 'Stacking…' : 'Stack in EW'));
   stackedBtn.title = 'Render all currently filtered locales stacked vertically in the Experience Workspace content area';
   stackedBtn.addEventListener('click', () => {
     openStackedInEWCanvas();
@@ -1054,10 +1227,11 @@ function buildRailPanel() {
 
   const refreshBtn = document.createElement('button');
   refreshBtn.type = 'button';
-  refreshBtn.className = 'btn';
+  refreshBtn.className = `nx-action-btn-icon nx-btn-sm${state.busyKey === 'reload' ? ' is-spinning' : ''}`;
   refreshBtn.disabled = state.busyKey === 'reload';
-  refreshBtn.textContent = state.busyKey === 'reload' ? 'Reloading…' : '↻ Reload';
+  refreshBtn.setAttribute('aria-label', 'Reload locales');
   refreshBtn.title = 'Re-fetch locales, pages, and status from Experience Workspace';
+  refreshBtn.append(iconEl('refresh'));
   refreshBtn.addEventListener('click', async () => {
     state.busyKey = 'reload';
     render();
@@ -1080,72 +1254,83 @@ function buildRailPanel() {
     const ctx = document.createElement('div');
     ctx.className = 'rail-context';
     ctx.innerHTML = `
-      <span class="rail-context-path" title="/${state.activeFullPath}">/${state.activeFullPath}</span>
-      <span>${state.activeLocale}</span>
+      <span class="rail-context-path" title="/${escapeHtml(state.activeFullPath)}">/${escapeHtml(state.activeFullPath)}</span>
+      <span class="lb-count">${escapeHtml(state.activeLocale)}</span>
     `;
     header.append(ctx);
   }
 
-  // Tabs
-  const tabs = document.createElement('div');
-  tabs.className = 'rail-tabs';
+  // S2 underline tabs with roving tabindex + arrow key navigation
+  const tabsWrap = document.createElement('div');
+  tabsWrap.className = 'rail-tabs';
+  const tabList = document.createElement('div');
+  tabList.setAttribute('role', 'tablist');
+  tabList.setAttribute('aria-label', 'Locale Browser views');
 
-  const locTab = document.createElement('button');
-  locTab.type = 'button';
-  locTab.className = `rail-tab${state.activeTab === 'locales' ? ' active' : ''}`;
-  locTab.textContent = 'Locales';
-  locTab.addEventListener('click', () => {
-    state.activeTab = 'locales';
+  const tabDefs = [
+    ['locales', 'Locales'],
+    ['pages', 'All Pages'],
+  ];
+
+  const selectTab = (id) => {
+    if (state.activeTab === id) return;
+    state.activeTab = id;
     state.searchQuery = '';
     render();
+  };
+
+  tabList.addEventListener('keydown', (e) => {
+    const i = tabDefs.findIndex(([id]) => id === state.activeTab);
+    const next = {
+      ArrowRight: (i + 1) % tabDefs.length,
+      ArrowLeft: (i - 1 + tabDefs.length) % tabDefs.length,
+      Home: 0,
+      End: tabDefs.length - 1,
+    }[e.key];
+    if (next === undefined) return;
+    e.preventDefault();
+    selectTab(tabDefs[next][0]);
+    document.getElementById(`lb-tab-${tabDefs[next][0]}`)?.focus();
   });
 
-  const pagesTab = document.createElement('button');
-  pagesTab.type = 'button';
-  pagesTab.className = `rail-tab${state.activeTab === 'pages' ? ' active' : ''}`;
-  pagesTab.textContent = 'All Pages';
-  pagesTab.addEventListener('click', () => {
-    state.activeTab = 'pages';
-    state.searchQuery = '';
-    render();
-  });
+  for (const [id, label] of tabDefs) {
+    const tabBtn = document.createElement('button');
+    tabBtn.type = 'button';
+    tabBtn.id = `lb-tab-${id}`;
+    tabBtn.setAttribute('role', 'tab');
+    tabBtn.setAttribute('aria-controls', 'rail-body');
+    tabBtn.setAttribute('aria-selected', String(state.activeTab === id));
+    tabBtn.setAttribute('tabindex', state.activeTab === id ? '0' : '-1');
+    tabBtn.textContent = label;
+    if (id === 'pages' && state.canonicalPaths.length > 0) {
+      const count = document.createElement('span');
+      count.className = 'lb-count';
+      count.textContent = String(state.canonicalPaths.length);
+      tabBtn.append(count);
+    }
+    tabBtn.addEventListener('click', () => selectTab(id));
+    tabList.append(tabBtn);
+  }
 
-  tabs.append(locTab, pagesTab);
-  header.append(tabs);
+  tabsWrap.append(tabList);
+  header.append(tabsWrap);
+
+  const progress = document.createElement('div');
+  progress.id = 'lb-progress';
+  progress.className = 'lb-progress';
+  progress.setAttribute('role', 'progressbar');
+  progress.setAttribute('aria-label', 'Working');
+  progress.hidden = state.mode !== 'loading' && !state.busyKey;
+  header.append(progress);
+
   rail.append(header);
 
   // Search & Sort bar (persistent — typing only updates #rail-body, never loses focus!)
   const searchRow = document.createElement('div');
   searchRow.className = 'rail-search-row';
-  const input = document.createElement('input');
-  input.type = 'search';
-  input.className = 'input';
-  input.placeholder = state.activeTab === 'locales' ? 'Search locales (e.g. de, Japan)…' : 'Filter pages…';
-  input.value = state.searchQuery;
-  input.addEventListener('input', (e) => {
-    state.searchQuery = e.target.value;
-    saveUiState();
-    renderBodyOnly();
-  });
-  searchRow.append(input);
-
+  searchRow.append(buildSearchControl());
   if (state.activeTab === 'locales') {
-    const sortSelect = document.createElement('select');
-    sortSelect.className = 'select';
-    sortSelect.title = 'Sort locales';
-    sortSelect.innerHTML = `
-      <option value="default">Default</option>
-      <option value="code">Code A–Z</option>
-      <option value="label">Language A–Z</option>
-      <option value="status">Status</option>
-    `;
-    sortSelect.value = state.sortBy;
-    sortSelect.addEventListener('change', (e) => {
-      state.sortBy = e.target.value;
-      saveUiState();
-      renderBodyOnly();
-    });
-    searchRow.append(sortSelect);
+    searchRow.append(buildSortControl());
   }
   rail.append(searchRow);
 
@@ -1153,6 +1338,8 @@ function buildRailPanel() {
   const body = document.createElement('div');
   body.id = 'rail-body';
   body.className = 'rail-body';
+  body.setAttribute('role', 'tabpanel');
+  body.setAttribute('aria-labelledby', `lb-tab-${state.activeTab}`);
 
   if (state.mode === 'loading') {
     body.innerHTML = '<div class="empty-state"><h3>Loading locales…</h3><p>Reading site structure from Experience Workspace.</p></div>';
@@ -1182,13 +1369,13 @@ function buildSingleDemoDoc() {
   article.className = 'ew-sim-doc';
   article.innerHTML = `
     <div class="ew-sim-doc-meta">
-      <span class="badge badge-current">${state.activeLocale}</span>
-      <span>${locObj?.label || ''}</span>
-      <span class="badge ${badge.cls}">${badge.label}</span>
+      ${statusLightHtml('current', state.activeLocale)}
+      <span>${escapeHtml(locObj?.label || '')}</span>
+      ${statusLightHtml(badge.variant, badge.label)}
     </div>
-    <h1>${preview.heading}</h1>
-    <p>${preview.lead}</p>
-    <span class="ew-sim-cta">${preview.cta}</span>
+    <h1>${escapeHtml(preview.heading)}</h1>
+    <p>${escapeHtml(preview.lead)}</p>
+    <span class="nx-btn-accent">${escapeHtml(preview.cta)}</span>
   `;
   return article;
 }
@@ -1213,7 +1400,7 @@ function buildStandaloneSimulator(railPanel) {
   bar.className = 'ew-sim-bar';
   bar.innerHTML = `
     <strong>Experience Workspace Canvas (Local Simulator)</strong>
-    <span class="ew-sim-hash">${hashUrl}</span>
+    <span class="ew-sim-hash">${escapeHtml(hashUrl)}</span>
   `;
   canvas.append(bar);
 
@@ -1235,7 +1422,18 @@ function buildStandaloneSimulator(railPanel) {
   return shell;
 }
 
+function popoverOpen() {
+  return [...document.querySelectorAll('nx-picker')]
+    .some((p) => p.open || p.shadowRoot?.querySelector('[aria-expanded="true"]'));
+}
+
 function render() {
+  if (popoverOpen()) {
+    clearTimeout(renderRetry);
+    renderRetry = setTimeout(render, 300);
+    return;
+  }
+
   const root = document.getElementById('app');
   if (!root) return;
   root.innerHTML = '';
@@ -1297,7 +1495,7 @@ async function init() {
   const hydrated = hydrateFromCacheSync();
   render();
 
-  const sdk = await resolveSDK();
+  const [, sdk] = await Promise.all([loadNx2Components(), resolveSDK()]);
   const org = sdk?.context?.org ?? sdk?.project?.org;
   const repo = sdk?.context?.repo ?? sdk?.project?.repo;
 
@@ -1306,7 +1504,7 @@ async function init() {
     state.mode = 'ew';
     state.org = org;
     state.repo = repo;
-    state.ref = sdk.context?.ref ?? sdk.project?.ref ?? 'main';
+    state.ref = sdk.context?.ref ?? sdk?.project?.ref ?? 'main';
     state.token = sdk.token || '';
     state.actions = sdk.actions || null;
     state.client = new DAClient({
@@ -1329,8 +1527,8 @@ async function init() {
       if (initialPath === STACK_PAGE_PATH) {
         if (state.activeFullPath !== STACK_PAGE_PATH) {
           state.activeFullPath = STACK_PAGE_PATH;
-          render();
         }
+        render();
         return;
       }
       if (initialPath && initialPath !== state.activeFullPath) {
@@ -1341,9 +1539,9 @@ async function init() {
           state.activeFullPath = state.matrix[relativePath][state.activeLocale]?.fullPath
             || initialPath;
           saveUiState();
-          render();
         }
       }
+      render();
       return;
     }
 
