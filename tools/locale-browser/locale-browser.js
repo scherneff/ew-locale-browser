@@ -490,11 +490,27 @@ function buildLocalesList() {
     return frag;
   }
 
+  const baseLocaleId = row['en-us']?.exists
+    ? 'en-us'
+    : (row.en?.exists ? 'en' : state.locales.find((l) => row[l.id]?.exists)?.id);
+  const baseCell = baseLocaleId ? row[baseLocaleId] : null;
+
   for (const loc of visibleLocales) {
     const cell = row[loc.id];
     const isCurrent = cell.fullPath === state.activeFullPath;
     const statusEntry = state.statusCache[cell.fullPath];
     const badge = getStatusBadge(cell, statusEntry);
+    const isOutdated = Boolean(
+      cell.exists
+      && baseCell?.exists
+      && loc.id !== baseLocaleId
+      && typeof baseCell.lastModified === 'number'
+      && typeof cell.lastModified === 'number'
+      && cell.lastModified < baseCell.lastModified,
+    );
+    const outdatedTitle = isOutdated
+      ? `Last modified ${new Date(cell.lastModified).toLocaleString()} — ${baseLocaleId} was updated ${new Date(baseCell.lastModified).toLocaleString()}`
+      : '';
 
     const card = document.createElement('div');
     card.className = `locale-row${isCurrent ? ' current' : ''}${cell.exists ? '' : ' missing'}`;
@@ -514,6 +530,7 @@ function buildLocalesList() {
           <span class="locale-name">${loc.label}</span>
         </div>
         <div class="locale-path">/${cell.fullPath}</div>
+        ${isOutdated ? `<div class="locale-outdated" title="${outdatedTitle}">⚠ Not modified since last ${baseLocaleId} update</div>` : ''}
       </div>
       <span class="badge ${isCurrent ? 'badge-current' : badge.cls}" data-status-path="${cell.fullPath}">
         ${isCurrent ? 'Viewing' : badge.label}
