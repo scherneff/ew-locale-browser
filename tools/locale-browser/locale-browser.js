@@ -6,6 +6,7 @@ import {
   normalizePath,
 } from './locale-discovery.js';
 import { DAClient } from './da-client.js';
+import { translateDAHtml, translateText, toTranslateLang } from './translator.js';
 import {
   DEMO_ORG,
   DEMO_REPO,
@@ -323,7 +324,27 @@ async function handleCopyPage(targetLocale, relPath, { translate = false } = {})
   renderBodyOnly();
 
   try {
-    if (state.mode !== 'demo') {
+    if (state.mode === 'demo') {
+      if (translate) {
+        const srcPreview = DEMO_PAGE_PREVIEW[sourceCell.fullPath] || {
+          heading: `/${sourceCell.fullPath}`,
+          lead: `Localized document content for ${sourceLocaleId}.`,
+          cta: 'Learn more',
+        };
+        const srcLang = toTranslateLang(sourceLocaleId);
+        const tgtLang = toTranslateLang(targetLocaleId);
+        const [heading, lead, cta] = await Promise.all([
+          translateText(srcPreview.heading, srcLang, tgtLang),
+          translateText(srcPreview.lead, srcLang, tgtLang),
+          translateText(srcPreview.cta, srcLang, tgtLang),
+        ]);
+        DEMO_PAGE_PREVIEW[targetCell.fullPath] = { heading, lead, cta };
+      }
+    } else if (translate) {
+      const sourceHtml = await state.client.getSource(sourceCell.fullPath);
+      const translatedHtml = await translateDAHtml(sourceHtml, sourceLocaleId, targetLocaleId);
+      await state.client.putSource(targetCell.fullPath, translatedHtml);
+    } else {
       await state.client.copyPage(sourceCell.fullPath, targetCell.fullPath);
     }
 
@@ -338,20 +359,14 @@ async function handleCopyPage(targetLocale, relPath, { translate = false } = {})
     state.statusCache[targetCell.fullPath] = { preview: { status: 404 }, live: { status: 404 } };
     writeCache();
 
-    // Open the newly created locale page directly in the EW content area
+    // Open the newly created (and translated) locale page directly in the EW content area
     openInEWCanvas(targetCell.fullPath);
 
-    if (translate) {
-      const prompt = `Translate the page /${targetCell.fullPath} (copied from ${sourceLocaleId}) into ${targetLocale.label} (${targetLocaleId}). Preserve all EDS blocks, section metadata, links, and formatting — only translate the human-readable copy and page metadata title/description.`;
-      if (state.mode === 'ew' && state.actions?.setPrompt) {
-        state.actions.setPrompt(prompt, { autoSend: true });
-        showToast(`Copied & started translation to ${targetLocale.label}`);
-      } else {
-        showToast(`Copied to /${targetCell.fullPath} & queued translation to ${targetLocale.label}`);
-      }
-    } else {
-      showToast(`Copied /${sourceCell.fullPath} → /${targetCell.fullPath}`);
-    }
+    showToast(
+      translate
+        ? `Copied & translated to ${targetLocale.label} (/${targetCell.fullPath})`
+        : `Copied /${sourceCell.fullPath} → /${targetCell.fullPath}`,
+    );
   } catch (err) {
     showToast(`${translate ? 'Copy & Translate' : 'Copy'} failed: ${err.message}`);
   } finally {
