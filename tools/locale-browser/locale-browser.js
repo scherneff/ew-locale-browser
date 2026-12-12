@@ -64,6 +64,45 @@ async function resolveSDK(timeoutMs = 1500) {
   ]);
 }
 
+const CACHE_PREFIX = 'ew-locale-browser:v1:';
+
+function cacheKey(org, repo) {
+  return `${CACHE_PREFIX}${org}/${repo}`;
+}
+
+function readCache(org, repo) {
+  try {
+    const raw = sessionStorage.getItem(cacheKey(org, repo));
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCache() {
+  if (state.mode !== 'ew' || !state.org || !state.repo) return;
+  try {
+    sessionStorage.setItem(cacheKey(state.org, state.repo), JSON.stringify({
+      savedAt: Date.now(),
+      locales: state.locales,
+      canonicalPaths: state.canonicalPaths,
+      matrix: state.matrix,
+      statsByLocale: state.statsByLocale,
+      statusCache: state.statusCache,
+    }));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function clearCache(org, repo) {
+  try {
+    sessionStorage.removeItem(cacheKey(org, repo));
+  } catch {
+    // ignore
+  }
+}
+
 function getStatusBadge(cell, statusEntry) {
   if (!cell?.exists) return { cls: 'badge-missing', label: 'Missing' };
   if (!statusEntry) return { cls: 'badge-draft', label: 'In DA' };
@@ -124,13 +163,13 @@ async function fetchStatusForCanonicalPath(relPath) {
     }),
   );
 
+  writeCache();
   render();
 }
 
-async function loadSiteData(initialRawPath = '') {
-  state.statusCache = {};
-
+async function loadSiteData(initialRawPath = '', { force = false } = {}) {
   if (state.mode === 'demo') {
+    state.statusCache = {};
     const locales = discoverLocales(DEMO_ROOT_ENTRIES);
     const { canonicalPaths, matrix, statsByLocale } = buildCoverageMatrix(
       locales,
@@ -141,34 +180,47 @@ async function loadSiteData(initialRawPath = '') {
     state.matrix = matrix;
     state.statsByLocale = statsByLocale;
   } else {
-    const rootEntries = await state.client.list('');
-    const nestedByRegion = {};
-    const regionCandidates = rootEntries.filter(
-      (e) => !e.ext && e.name && isRegionSegment(e.name),
-    );
-    await Promise.all(
-      regionCandidates.map(async (entry) => {
-        try {
-          nestedByRegion[entry.name.toLowerCase()] = await state.client.list(entry.name);
-        } catch {
-          // ignore inaccessible folders
-        }
-      }),
-    );
+    const cached = !force ? readCache(state.org, state.repo) : null;
+    if (cached?.locales?.length) {
+      state.locales = cached.locales;
+      state.canonicalPaths = cached.canonicalPaths || [];
+      state.matrix = cached.matrix || {};
+      state.statsByLocale = cached.statsByLocale || {};
+      state.statusCache = cached.statusCache || {};
+    } else {
+      state.statusCache = {};
+      if (force) clearCache(state.org, state.repo);
 
-    const locales = discoverLocales(rootEntries, nestedByRegion);
-    const pagesByLocale = {};
-    await Promise.all(
-      locales.map(async (loc) => {
-        pagesByLocale[loc.id] = await state.client.listPagesRecursive(loc.prefix);
-      }),
-    );
+      const rootEntries = await state.client.list('');
+      const nestedByRegion = {};
+      const regionCandidates = rootEntries.filter(
+        (e) => !e.ext && e.name && isRegionSegment(e.name),
+      );
+      await Promise.all(
+        regionCandidates.map(async (entry) => {
+          try {
+            nestedByRegion[entry.name.toLowerCase()] = await state.client.list(entry.name);
+          } catch {
+            // ignore inaccessible folders
+          }
+        }),
+      );
 
-    const { canonicalPaths, matrix, statsByLocale } = buildCoverageMatrix(locales, pagesByLocale);
-    state.locales = locales;
-    state.canonicalPaths = canonicalPaths;
-    state.matrix = matrix;
-    state.statsByLocale = statsByLocale;
+      const locales = discoverLocales(rootEntries, nestedByRegion);
+      const pagesByLocale = {};
+      await Promise.all(
+        locales.map(async (loc) => {
+          pagesByLocale[loc.id] = await state.client.listPagesRecursive(loc.prefix);
+        }),
+      );
+
+      const { canonicalPaths, matrix, statsByLocale } = buildCoverageMatrix(locales, pagesByLocale);
+      state.locales = locales;
+      state.canonicalPaths = canonicalPaths;
+      state.matrix = matrix;
+      state.statsByLocale = statsByLocale;
+      writeCache();
+    }
   }
 
   // Match the currently open page in EW canvas (if provided)
@@ -229,6 +281,7 @@ async function handleCopyAndOpen(targetLocaleId, relPath) {
       stat.percent = stat.total > 0 ? Math.round((stat.present / stat.total) * 100) : 100;
     }
     state.statusCache[targetCell.fullPath] = { preview: { status: 404 }, live: { status: 404 } };
+    writeCache();
 
     // Open the newly created locale page directly in the EW content area
     openInEWCanvas(targetCell.fullPath);
@@ -254,6 +307,7 @@ async function handlePreview(fullPath) {
     } else {
       await state.client.preview(fullPath);
       state.statusCache[fullPath] = await state.client.getStatus(fullPath);
+      writeCache();
       showToast(`Preview updated for /${fullPath}`);
     }
   } catch (err) {
@@ -277,6 +331,7 @@ async function handlePublish(fullPath) {
     } else {
       await state.client.publish(fullPath);
       state.statusCache[fullPath] = await state.client.getStatus(fullPath);
+      writeCache();
       showToast(`Published /${fullPath}`);
     }
   } catch (err) {
@@ -481,10 +536,21 @@ function buildRailPanel() {
   const refreshBtn = document.createElement('button');
   refreshBtn.type = 'button';
   refreshBtn.className = 'btn';
-  refreshBtn.textContent = '↻';
-  refreshBtn.title = 'Refresh locales & status';
-  refreshBtn.addEventListener('click', () => {
-    loadSiteData(state.activeFullPath).catch((err) => showToast(`Refresh failed: ${err.message}`));
+  refreshBtn.disabled = state.busyKey === 'reload';
+  refreshBtn.textContent = state.busyKey === 'reload' ? 'Reloading…' : '↻ Reload';
+  refreshBtn.title = 'Re-fetch locales, pages, and status from Experience Workspace';
+  refreshBtn.addEventListener('click', async () => {
+    state.busyKey = 'reload';
+    render();
+    try {
+      await loadSiteData(state.activeFullPath, { force: true });
+      showToast('Locales reloaded');
+    } catch (err) {
+      showToast(`Reload failed: ${err.message}`);
+    } finally {
+      state.busyKey = null;
+      render();
+    }
   });
   rightMeta.append(refreshBtn);
   titleRow.append(rightMeta);
