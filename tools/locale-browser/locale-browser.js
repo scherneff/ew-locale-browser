@@ -137,7 +137,7 @@ function clearCache(org, repo) {
 }
 
 function getStatusBadge(cell, statusEntry) {
-  if (!cell?.exists) return { cls: 'badge-missing', label: 'Missing' };
+  if (!cell?.exists) return { cls: 'badge-missing', label: "Content doesn't exist" };
   if (!statusEntry) return { cls: 'badge-draft', label: 'In DA' };
   if (statusEntry.live?.status === 200) return { cls: 'badge-live', label: 'Live' };
   if (statusEntry.preview?.status === 200) return { cls: 'badge-preview', label: 'Preview' };
@@ -305,7 +305,8 @@ async function loadSiteData(initialRawPath = '', { force = false } = {}) {
   }
 }
 
-async function handleCopyAndOpen(targetLocaleId, relPath) {
+async function handleCopyPage(targetLocale, relPath, { translate = false } = {}) {
+  const targetLocaleId = targetLocale.id;
   const sourceLocaleId = state.matrix[relPath]?.[state.activeLocale]?.exists
     ? state.activeLocale
     : state.locales.find((l) => state.matrix[relPath]?.[l.id]?.exists)?.id;
@@ -318,8 +319,8 @@ async function handleCopyAndOpen(targetLocaleId, relPath) {
     return;
   }
 
-  state.busyKey = `copy:${targetCell.fullPath}`;
-  render();
+  state.busyKey = `${translate ? 'translate' : 'copy'}:${targetCell.fullPath}`;
+  renderBodyOnly();
 
   try {
     if (state.mode !== 'demo') {
@@ -339,11 +340,23 @@ async function handleCopyAndOpen(targetLocaleId, relPath) {
 
     // Open the newly created locale page directly in the EW content area
     openInEWCanvas(targetCell.fullPath);
+
+    if (translate) {
+      const prompt = `Translate the page /${targetCell.fullPath} (copied from ${sourceLocaleId}) into ${targetLocale.label} (${targetLocaleId}). Preserve all EDS blocks, section metadata, links, and formatting — only translate the human-readable copy and page metadata title/description.`;
+      if (state.mode === 'ew' && state.actions?.setPrompt) {
+        state.actions.setPrompt(prompt, { autoSend: true });
+        showToast(`Copied & started translation to ${targetLocale.label}`);
+      } else {
+        showToast(`Copied to /${targetCell.fullPath} & queued translation to ${targetLocale.label}`);
+      }
+    } else {
+      showToast(`Copied /${sourceCell.fullPath} → /${targetCell.fullPath}`);
+    }
   } catch (err) {
-    showToast(`Copy failed: ${err.message}`);
+    showToast(`${translate ? 'Copy & Translate' : 'Copy'} failed: ${err.message}`);
   } finally {
     state.busyKey = null;
-    render();
+    renderBodyOnly();
   }
 }
 
@@ -526,15 +539,26 @@ function buildLocalesList() {
         actionsRow.append(cmpBtn);
       }
     } else {
+      const isCopying = state.busyKey === `copy:${cell.fullPath}`;
+      const isTranslating = state.busyKey === `translate:${cell.fullPath}`;
+
       const copyBtn = document.createElement('button');
       copyBtn.type = 'button';
-      copyBtn.className = 'btn btn-primary';
-      copyBtn.disabled = state.busyKey === `copy:${cell.fullPath}`;
-      copyBtn.textContent = copyBtn.disabled
-        ? 'Copying…'
-        : `Copy from ${state.activeLocale || 'base'} & Open`;
-      copyBtn.addEventListener('click', () => handleCopyAndOpen(loc.id, relPath));
+      copyBtn.className = 'btn';
+      copyBtn.disabled = isCopying || isTranslating;
+      copyBtn.textContent = isCopying ? 'Copying…' : 'Copy';
+      copyBtn.title = `Copy current page from ${state.activeLocale || 'base'} to /${cell.fullPath}`;
+      copyBtn.addEventListener('click', () => handleCopyPage(loc, relPath, { translate: false }));
       actionsRow.append(copyBtn);
+
+      const translateBtn = document.createElement('button');
+      translateBtn.type = 'button';
+      translateBtn.className = 'btn btn-primary';
+      translateBtn.disabled = isCopying || isTranslating;
+      translateBtn.textContent = isTranslating ? 'Translating…' : 'Copy & Translate';
+      translateBtn.title = `Copy current page to /${cell.fullPath} and translate into ${loc.label}`;
+      translateBtn.addEventListener('click', () => handleCopyPage(loc, relPath, { translate: true }));
+      actionsRow.append(translateBtn);
     }
 
     card.append(actionsRow);
