@@ -2,6 +2,14 @@
 
 A native [Experience Workspace (DA) App SDK](https://docs.da.live/developers/guides/developing-apps-and-plugins) **right-rail extension** (`da-tool-panel`) for multi-locale AEM Edge Delivery Services sites, styled with the Experience Workspace **Spectrum 2 (`nx2`)** design system.
 
+## Demo
+
+<video src="https://raw.githubusercontent.com/scherneff/ew-locale-browser/main/docs/demo.mp4" controls width="100%">
+  <a href="docs/demo.mp4">Watch the Locale Browser demo video (MP4)</a>
+</video>
+
+> Can't see the inline player? [Open `docs/demo.mp4` directly](https://github.com/scherneff/ew-locale-browser/blob/main/docs/demo.mp4).
+
 ## Visual Preview
 
 | Before | After (Spectrum 2 / `nx2`) | All Pages |
